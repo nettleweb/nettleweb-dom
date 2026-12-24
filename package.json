@@ -1,7 +1,7 @@
 {
 	"name": "@nettleweb/dom",
 	"author": "NettleWeb Development Team <support@nettleweb.com> (https://nettleweb.com/)",
-	"license": "MIT",
+	"license": "SEE LICENSE IN LICENSE.md",
 	"version": "0.1.0",
 	"homepage": "https://github.com/nettleweb/nettleweb-dom",
 	"description": "High-performance, standards-compliant, zero-dependency DOM, HTML5, XML, SVG, and CSSOM parser for any JavaScript environment.",
