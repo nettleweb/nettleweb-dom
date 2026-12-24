@@ -10,6 +10,83 @@ export interface CSSStyleSheetInit {
 	disabled?: boolean;
 }
 
+function isCanonicalArrayIndex(prop: string): boolean {
+	if (prop.length === 0) return false;
+	const c0 = prop.charCodeAt(0);
+	if (c0 < 48 || c0 > 57) return false;
+	const n = Number(prop);
+	return n >= 0 && n < 0xffffffff && String(n) === prop;
+}
+
+function escapeCssString(s: string): string {
+	let out = "";
+	for (let i = 0; i < s.length; i++) {
+		const cc = s.charCodeAt(i);
+		if (cc === 34 /* " */ || cc === 92 /* \ */) {
+			out += "\\" + s[i];
+		} else if (cc >= 0x01 && cc <= 0x1f || cc === 0x7f) {
+			out += "\\" + cc.toString(16) + " ";
+		} else if (cc === 0) {
+			out += "\ufffd";
+		} else {
+			out += s[i];
+		}
+	}
+	return out;
+}
+
+function escapeCssIdent(s: string): string {
+	let out = "";
+	for (let i = 0; i < s.length; i++) {
+		const cc = s.charCodeAt(i);
+		if (cc === 0) {
+			out += "\ufffd";
+		} else if (cc >= 0x01 && cc <= 0x1f || cc === 0x7f) {
+			out += "\\" + cc.toString(16) + " ";
+		} else if (
+			(i === 0 && cc >= 48 && cc <= 57) ||
+			(i === 1 && s.charCodeAt(0) === 45 && cc >= 48 && cc <= 57)
+		) {
+			out += "\\" + cc.toString(16) + " ";
+		} else if (
+			(cc >= 65 && cc <= 90) ||
+			(cc >= 97 && cc <= 122) ||
+			(cc >= 48 && cc <= 57) ||
+			cc === 45 ||
+			cc === 95 ||
+			cc >= 128
+		) {
+			out += s[i];
+		} else {
+			out += "\\" + s[i];
+		}
+	}
+	return out;
+}
+
+function setParentStyleSheetDeep(rule: CSSRule, sheet: CSSStyleSheet | null): void {
+	rule.parentStyleSheet = sheet;
+	if (rule instanceof CSSGroupingRule || rule instanceof CSSKeyframesRule) {
+		const children = rule.cssRules._rules;
+		for (let i = 0; i < children.length; i++) {
+			setParentStyleSheetDeep(children[i], sheet);
+		}
+	}
+}
+
+function normalizeKeyframeKey(select: string): string {
+	const parts = select.split(",");
+	const out: string[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		const p = parts[i].trim().toLowerCase();
+		if (!p) continue;
+		if (p === "from") out.push("0%");
+		else if (p === "to") out.push("100%");
+		else out.push(p);
+	}
+	return out.join(", ");
+}
+
 export class MediaList implements Iterable<string> {
 	[index: number]: string;
 	/** @internal */
@@ -19,11 +96,40 @@ export class MediaList implements Iterable<string> {
 		if (mediaText) this.mediaText = mediaText;
 		return new Proxy(this, {
 			get(obj, prop, receiver) {
-				if (typeof prop === "string" && /^\d+$/.test(prop)) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
 					const i = Number(prop);
 					return i < obj._items.length ? obj._items[i] : undefined;
 				}
 				return Reflect.get(obj, prop, receiver);
+			},
+			has(obj, prop) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
+					return Number(prop) < obj._items.length;
+				}
+				return prop in obj;
+			},
+			ownKeys(obj) {
+				const keys = Reflect.ownKeys(obj);
+				for (let i = 0; i < obj._items.length; i++) {
+					const k = String(i);
+					if (!keys.includes(k)) keys.push(k);
+				}
+				return keys;
+			},
+			getOwnPropertyDescriptor(obj, prop) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
+					const i = Number(prop);
+					if (i < obj._items.length) {
+						return {
+							value: obj._items[i],
+							writable: false,
+							enumerable: true,
+							configurable: true,
+						};
+					}
+					return undefined;
+				}
+				return Reflect.getOwnPropertyDescriptor(obj, prop);
 			},
 		});
 	}
@@ -88,11 +194,40 @@ export class CSSRuleList implements Iterable<CSSRule> {
 		this._rules = rules;
 		return new Proxy(this, {
 			get(obj, prop, receiver) {
-				if (typeof prop === "string" && /^\d+$/.test(prop)) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
 					const i = Number(prop);
 					return i < obj._rules.length ? obj._rules[i] : undefined;
 				}
 				return Reflect.get(obj, prop, receiver);
+			},
+			has(obj, prop) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
+					return Number(prop) < obj._rules.length;
+				}
+				return prop in obj;
+			},
+			ownKeys(obj) {
+				const keys = Reflect.ownKeys(obj);
+				for (let i = 0; i < obj._rules.length; i++) {
+					const k = String(i);
+					if (!keys.includes(k)) keys.push(k);
+				}
+				return keys;
+			},
+			getOwnPropertyDescriptor(obj, prop) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
+					const i = Number(prop);
+					if (i < obj._rules.length) {
+						return {
+							value: obj._rules[i],
+							writable: false,
+							enumerable: true,
+							configurable: true,
+						};
+					}
+					return undefined;
+				}
+				return Reflect.getOwnPropertyDescriptor(obj, prop);
 			},
 		});
 	}
@@ -124,9 +259,6 @@ export abstract class CSSRule {
 	static readonly NAMESPACE_RULE = 10;
 	static readonly COUNTER_STYLE_RULE = 11;
 	static readonly SUPPORTS_RULE = 12;
-	static readonly LAYER_BLOCK_RULE = 14;
-	static readonly LAYER_STATEMENT_RULE = 15;
-	static readonly CONTAINER_RULE = 17;
 
 	readonly type: number;
 	parentRule: CSSRule | null = null;
@@ -140,21 +272,32 @@ export abstract class CSSRule {
 }
 
 export class CSSStyleRule extends CSSRule {
-	selectorText: string;
+	private _selectorText: string;
 	readonly style: CSSStyleDeclaration;
 
 	constructor(selectorText: string, style?: CSSStyleDeclaration) {
 		super(CSSRule.STYLE_RULE);
-		this.selectorText = selectorText;
+		this._selectorText = selectorText;
 		this.style = style ?? new CSSStyleDeclaration(null, this);
 		this.style.parentRule = this;
+	}
+
+	get selectorText(): string {
+		return this._selectorText;
+	}
+
+	set selectorText(value: string) {
+		const str = String(value).trim();
+		if (!str) return;
+		if (_validateSelector && !_validateSelector(str)) return;
+		this._selectorText = str;
 	}
 
 	override get cssText(): string {
 		const decls = this.style.cssText;
 		return decls
-			? `${this.selectorText} { ${decls} }`
-			: `${this.selectorText} { }`;
+			? `${this._selectorText} { ${decls} }`
+			: `${this._selectorText} { }`;
 	}
 }
 
@@ -174,8 +317,17 @@ export abstract class CSSGroupingRule extends CSSRule {
 		if (i > rules.length) {
 			throw new DOMException("Rule index out of bounds.", "IndexSizeError");
 		}
+		if (
+			parsed.type === CSSRule.IMPORT_RULE ||
+			parsed.type === CSSRule.NAMESPACE_RULE
+		) {
+			throw new DOMException(
+				"Cannot insert @import or @namespace rule inside a grouping rule.",
+				"HierarchyRequestError",
+			);
+		}
 		parsed.parentRule = this;
-		parsed.parentStyleSheet = this.parentStyleSheet;
+		setParentStyleSheetDeep(parsed, this.parentStyleSheet);
 		rules.splice(i, 0, parsed);
 		return i;
 	}
@@ -188,7 +340,7 @@ export abstract class CSSGroupingRule extends CSSRule {
 		}
 		const [removed] = rules.splice(i, 1);
 		removed.parentRule = null;
-		removed.parentStyleSheet = null;
+		setParentStyleSheetDeep(removed, null);
 	}
 
 	/** @internal */
@@ -245,13 +397,24 @@ export class CSSContainerRule extends CSSGroupingRule {
 	readonly containerQuery: string;
 
 	constructor(conditionText: string) {
-		super(CSSRule.CONTAINER_RULE);
+		super(0);
 		this.conditionText = conditionText;
 		const trimmed = conditionText.trim();
-		const parenIdx = trimmed.indexOf("(");
-		if (parenIdx > 0) {
-			this.containerName = trimmed.slice(0, parenIdx).trim();
-			this.containerQuery = trimmed.slice(parenIdx).trim();
+		const m = /^([a-zA-Z_-][a-zA-Z0-9_-]*)\s+([\s\S]+)$/.exec(trimmed);
+		if (m !== null) {
+			const first = m[1].toLowerCase();
+			if (
+				first !== "not" &&
+				first !== "and" &&
+				first !== "or" &&
+				(m[2].startsWith("(") || /^not\s*\(/i.test(m[2]) || /^[a-zA-Z_-][a-zA-Z0-9_-]*\(/.test(m[2]))
+			) {
+				this.containerName = m[1];
+				this.containerQuery = m[2].trim();
+			} else {
+				this.containerName = "";
+				this.containerQuery = trimmed;
+			}
 		} else {
 			this.containerName = "";
 			this.containerQuery = trimmed;
@@ -270,7 +433,7 @@ export class CSSLayerBlockRule extends CSSGroupingRule {
 	readonly name: string;
 
 	constructor(name: string) {
-		super(CSSRule.LAYER_BLOCK_RULE);
+		super(0);
 		this.name = name;
 	}
 
@@ -282,11 +445,11 @@ export class CSSLayerBlockRule extends CSSGroupingRule {
 }
 
 export class CSSLayerStatementRule extends CSSRule {
-	readonly nameList: string[];
+	readonly nameList: readonly string[];
 
 	constructor(nameList: string[]) {
-		super(CSSRule.LAYER_STATEMENT_RULE);
-		this.nameList = nameList;
+		super(0);
+		this.nameList = Object.freeze(nameList.slice());
 	}
 
 	override get cssText(): string {
@@ -329,19 +492,23 @@ export class CSSKeyframesRule extends CSSRule {
 	}
 
 	deleteRule(select: string): void {
+		const norm = normalizeKeyframeKey(select);
 		const rules = this.cssRules._rules;
 		for (let i = rules.length - 1; i >= 0; i--) {
-			if ((rules[i] as CSSKeyframeRule).keyText === select) {
-				rules.splice(i, 1);
+			if (normalizeKeyframeKey((rules[i] as CSSKeyframeRule).keyText) === norm) {
+				const [removed] = rules.splice(i, 1);
+				removed.parentRule = null;
+				setParentStyleSheetDeep(removed, null);
 				return;
 			}
 		}
 	}
 
 	findRule(select: string): CSSKeyframeRule | null {
+		const norm = normalizeKeyframeKey(select);
 		const rules = this.cssRules._rules;
 		for (let i = rules.length - 1; i >= 0; i--) {
-			if ((rules[i] as CSSKeyframeRule).keyText === select) {
+			if (normalizeKeyframeKey((rules[i] as CSSKeyframeRule).keyText) === norm) {
 				return rules[i] as CSSKeyframeRule;
 			}
 		}
@@ -405,7 +572,8 @@ export class CSSImportRule extends CSSRule {
 
 	override get cssText(): string {
 		const m = this.media.mediaText;
-		return m ? `@import url("${this.href}") ${m};` : `@import url("${this.href}");`;
+		const h = escapeCssString(this.href);
+		return m ? `@import url("${h}") ${m};` : `@import url("${h}");`;
 	}
 }
 
@@ -420,9 +588,10 @@ export class CSSNamespaceRule extends CSSRule {
 	}
 
 	override get cssText(): string {
+		const uri = escapeCssString(this.namespaceURI);
 		return this.prefix
-			? `@namespace ${this.prefix} url("${this.namespaceURI}");`
-			: `@namespace url("${this.namespaceURI}");`;
+			? `@namespace ${escapeCssIdent(this.prefix)} url("${uri}");`
+			: `@namespace url("${uri}");`;
 	}
 }
 
@@ -452,15 +621,18 @@ export class StyleSheet {
 
 export class CSSStyleSheet extends StyleSheet {
 	readonly cssRules: CSSRuleList = new CSSRuleList();
+	/** @internal */
+	_baseURL: string | null;
 
 	constructor(options?: CSSStyleSheetInit, ownerNode: Element | null = null) {
 		super(
 			ownerNode,
-			options?.baseURL ?? null,
+			null,
 			ownerNode?.getAttribute("title") ?? null,
 			options?.media ?? ownerNode?.getAttribute("media") ?? "",
 			options?.disabled ?? false,
 		);
+		this._baseURL = options?.baseURL ?? null;
 	}
 
 	get rules(): CSSRuleList {
@@ -480,8 +652,57 @@ export class CSSStyleSheet extends StyleSheet {
 		if (i > rules.length) {
 			throw new DOMException("Rule index out of bounds.", "IndexSizeError");
 		}
-		parsed.parentStyleSheet = this;
+		if (parsed.type === CSSRule.IMPORT_RULE) {
+			for (let k = 0; k < i; k++) {
+				const r = rules[k];
+				if (
+					r.type !== CSSRule.IMPORT_RULE &&
+					!(r instanceof CSSLayerStatementRule)
+				) {
+					throw new DOMException(
+						"@import rule cannot be inserted after non-import rules.",
+						"HierarchyRequestError",
+					);
+				}
+			}
+		} else if (parsed.type === CSSRule.NAMESPACE_RULE) {
+			for (let k = 0; k < rules.length; k++) {
+				const r = rules[k];
+				if (
+					r.type !== CSSRule.IMPORT_RULE &&
+					r.type !== CSSRule.NAMESPACE_RULE &&
+					!(r instanceof CSSLayerStatementRule)
+				) {
+					throw new DOMException(
+						"@namespace rule cannot be inserted after style rules.",
+						"InvalidStateError",
+					);
+				}
+			}
+			for (let k = i; k < rules.length; k++) {
+				if (rules[k].type === CSSRule.IMPORT_RULE) {
+					throw new DOMException(
+						"@namespace rule cannot be inserted before @import rules.",
+						"HierarchyRequestError",
+					);
+				}
+			}
+		} else if (!(parsed instanceof CSSLayerStatementRule)) {
+			for (let k = i; k < rules.length; k++) {
+				const r = rules[k];
+				if (
+					r.type === CSSRule.IMPORT_RULE ||
+					r.type === CSSRule.NAMESPACE_RULE
+				) {
+					throw new DOMException(
+						"Cannot insert rule before @import or @namespace rules.",
+						"HierarchyRequestError",
+					);
+				}
+			}
+		}
 		parsed.parentRule = null;
+		setParentStyleSheetDeep(parsed, this);
 		rules.splice(i, 0, parsed);
 		return i;
 	}
@@ -493,11 +714,16 @@ export class CSSStyleSheet extends StyleSheet {
 			throw new DOMException("Rule index out of bounds.", "IndexSizeError");
 		}
 		const [removed] = rules.splice(i, 1);
-		removed.parentStyleSheet = null;
+		removed.parentRule = null;
+		setParentStyleSheetDeep(removed, null);
 	}
 
 	replaceSync(text: string): void {
 		const rules = this.cssRules._rules;
+		for (let i = 0; i < rules.length; i++) {
+			rules[i].parentRule = null;
+			setParentStyleSheetDeep(rules[i], null);
+		}
 		rules.length = 0;
 		if (_populateStyleSheet) {
 			_populateStyleSheet(this, String(text));
@@ -516,13 +742,16 @@ let _parseKeyframeRule: ((css: string) => CSSKeyframeRule | null) | null = null;
 let _populateStyleSheet:
 	| ((sheet: CSSStyleSheet, css: string) => void)
 	| null = null;
+let _validateSelector: ((selector: string) => boolean) | null = null;
 
 export function registerCSSParserCallbacks(
 	parseSingle: (css: string) => CSSRule | null,
 	parseKeyframe: (css: string) => CSSKeyframeRule | null,
 	populate: (sheet: CSSStyleSheet, css: string) => void,
+	validateSelector?: (selector: string) => boolean,
 ): void {
 	_parseSingleRule = parseSingle;
 	_parseKeyframeRule = parseKeyframe;
 	_populateStyleSheet = populate;
+	_validateSelector = validateSelector ?? null;
 }

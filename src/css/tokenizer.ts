@@ -2,6 +2,7 @@
 
 import {
 	CC_BACKSLASH,
+	CC_CR,
 	CC_DQUOTE,
 	CC_LBRACE,
 	CC_LBRACKET,
@@ -17,6 +18,42 @@ import {
 	hexValue,
 	isAsciiWhitespace,
 } from "../internal/char.ts";
+
+const CC_FF = 12;
+
+/**
+ * CSS Syntax Level 3 §3.3 preprocessing: replace \r\n, \r, \f with \n and \0 with \ufffd.
+ * Fast zero-allocation path when none of those characters are present.
+ */
+export function preprocessCss(css: string): string {
+	const len = css.length;
+	let needs = false;
+	for (let i = 0; i < len; i++) {
+		const cc = css.charCodeAt(i);
+		if (cc === CC_CR || cc === CC_FF || cc === 0) {
+			needs = true;
+			break;
+		}
+	}
+	if (!needs) return css;
+	let out = "";
+	let last = 0;
+	for (let i = 0; i < len; i++) {
+		const cc = css.charCodeAt(i);
+		if (cc === CC_CR) {
+			out += css.slice(last, i) + "\n";
+			if (i + 1 < len && css.charCodeAt(i + 1) === CC_LF) i++;
+			last = i + 1;
+		} else if (cc === CC_FF) {
+			out += css.slice(last, i) + "\n";
+			last = i + 1;
+		} else if (cc === 0) {
+			out += css.slice(last, i) + "\ufffd";
+			last = i + 1;
+		}
+	}
+	return last < len ? out + css.slice(last) : out;
+}
 
 /**
  * Skip ASCII whitespace and CSS comments starting at `pos`.
@@ -45,6 +82,7 @@ export function stripCssComments(
 	css: string,
 	start: number = 0,
 	end: number = css.length,
+	replacement: string = "",
 ): string {
 	let idx = css.indexOf("/*", start);
 	if (idx === -1 || idx >= end) {
@@ -57,10 +95,22 @@ export function stripCssComments(
 		const cc = css.charCodeAt(i);
 		if (quote !== 0) {
 			if (cc === CC_BACKSLASH && i + 1 < end) {
-				i++;
-			} else if (cc === quote) {
+				if (
+					css.charCodeAt(i + 1) === CC_CR &&
+					i + 2 < end &&
+					css.charCodeAt(i + 2) === CC_LF
+				) {
+					i += 2;
+				} else {
+					i++;
+				}
+			} else if (cc === quote || cc === CC_LF || cc === CC_CR || cc === CC_FF) {
 				quote = 0;
 			}
+			continue;
+		}
+		if (cc === CC_BACKSLASH && i + 1 < end) {
+			i++;
 			continue;
 		}
 		if (cc === CC_DQUOTE || cc === CC_SQUOTE) {
@@ -68,7 +118,7 @@ export function stripCssComments(
 			continue;
 		}
 		if (cc === CC_SLASH && i + 1 < end && css.charCodeAt(i + 1) === CC_STAR) {
-			out += css.slice(pos, i);
+			out += css.slice(pos, i) + replacement;
 			const close = css.indexOf("*/", i + 2);
 			if (close === -1 || close + 2 > end) {
 				return out;
@@ -90,13 +140,21 @@ export function skipCssString(css: string, pos: number, end: number): number {
 	while (i < end) {
 		const cc = css.charCodeAt(i);
 		if (cc === CC_BACKSLASH) {
-			i += 2;
+			if (
+				i + 2 < end &&
+				css.charCodeAt(i + 1) === CC_CR &&
+				css.charCodeAt(i + 2) === CC_LF
+			) {
+				i += 3;
+			} else {
+				i += 2;
+			}
 			continue;
 		}
 		if (cc === quote) {
 			return i + 1;
 		}
-		if (cc === CC_LF) {
+		if (cc === CC_LF || cc === CC_CR || cc === CC_FF) {
 			return i;
 		}
 		i++;
@@ -188,10 +246,17 @@ export function readCssEscape(
 	css: string,
 	pos: number,
 	end: number = css.length,
+	inString: boolean = false,
 ): [string, number] {
 	let i = pos + 1;
-	if (i >= end) return ["\ufffd", i];
+	if (i >= end) return [inString ? "" : "\ufffd", i];
 	const cc = css.charCodeAt(i);
+	if (inString && (cc === CC_LF || cc === CC_CR || cc === CC_FF)) {
+		if (cc === CC_CR && i + 1 < end && css.charCodeAt(i + 1) === CC_LF) {
+			return ["", i + 2];
+		}
+		return ["", i + 1];
+	}
 	const hv = hexValue(cc);
 	if (hv !== -1) {
 		let cp = hv;
@@ -205,20 +270,29 @@ export function readCssEscape(
 			count++;
 		}
 		if (i < end && isAsciiWhitespace(css.charCodeAt(i))) {
-			i++;
+			if (
+				css.charCodeAt(i) === CC_CR &&
+				i + 1 < end &&
+				css.charCodeAt(i + 1) === CC_LF
+			) {
+				i += 2;
+			} else {
+				i++;
+			}
 		}
 		if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
 			return ["\ufffd", i];
 		}
 		return [codePointToString(cp), i];
 	}
-	return [css[i], i + 1];
+	const cp = css.codePointAt(i)!;
+	return [codePointToString(cp), i + (cp > 0xffff ? 2 : 1)];
 }
 
 /**
  * Unescape a CSS identifier or string content.
  */
-export function unescapeCss(s: string): string {
+export function unescapeCss(s: string, inString: boolean = false): string {
 	let bs = s.indexOf("\\");
 	if (bs === -1) return s;
 	let out = "";
@@ -226,7 +300,7 @@ export function unescapeCss(s: string): string {
 	const len = s.length;
 	while (bs !== -1) {
 		out += s.slice(pos, bs);
-		const [ch, next] = readCssEscape(s, bs, len);
+		const [ch, next] = readCssEscape(s, bs, len, inString);
 		out += ch;
 		pos = next;
 		bs = s.indexOf("\\", pos);

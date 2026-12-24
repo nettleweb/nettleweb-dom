@@ -31,6 +31,6 @@ export class DOMParser {
 
 export class XMLSerializer {
 	serializeToString(root: Node): string {
-		return serializeXML(root, true);
+		return serializeXML(root, false);
 	}
 }

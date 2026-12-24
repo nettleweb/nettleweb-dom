@@ -85,7 +85,10 @@ function applyFilter(
 	if (filter === null) return FILTER_ACCEPT;
 	traverser._isActive = true;
 	try {
-		return typeof filter === "function" ? filter(node) : filter.acceptNode(node);
+		return (
+			(typeof filter === "function" ? filter(node) : filter.acceptNode(node)) &
+			0xffff
+		);
 	} finally {
 		traverser._isActive = false;
 	}
@@ -524,9 +527,12 @@ export class Range extends AbstractRange {
 	}
 
 	private _checkBoundary(node: Node, offset: number): number {
-		if (node._nodeType === NODE_DOCUMENT_TYPE) {
+		if (
+			node._nodeType === NODE_DOCUMENT_TYPE ||
+			node._nodeType === NODE_ATTRIBUTE
+		) {
 			throw new DOMException(
-				"Boundary node cannot be a DocumentType.",
+				"Boundary node cannot be a DocumentType or Attr.",
 				"InvalidNodeTypeError",
 			);
 		}
@@ -543,6 +549,8 @@ export class Range extends AbstractRange {
 	setStart(node: Node, offset: number): void {
 		const o = this._checkBoundary(node, offset);
 		if (
+			this.startContainer === null ||
+			this.endContainer === null ||
 			getRoot(this.startContainer) !== getRoot(node) ||
 			comparePoints(node, o, this.endContainer, this.endOffset) > 0
 		) {
@@ -556,6 +564,8 @@ export class Range extends AbstractRange {
 	setEnd(node: Node, offset: number): void {
 		const o = this._checkBoundary(node, offset);
 		if (
+			this.startContainer === null ||
+			this.endContainer === null ||
 			getRoot(this.endContainer) !== getRoot(node) ||
 			comparePoints(node, o, this.startContainer, this.startOffset) < 0
 		) {
@@ -621,9 +631,12 @@ export class Range extends AbstractRange {
 	}
 
 	selectNodeContents(node: Node): void {
-		if (node._nodeType === NODE_DOCUMENT_TYPE) {
+		if (
+			node._nodeType === NODE_DOCUMENT_TYPE ||
+			node._nodeType === NODE_ATTRIBUTE
+		) {
 			throw new DOMException(
-				"Node cannot be a DocumentType.",
+				"Node cannot be a DocumentType or Attr.",
 				"InvalidNodeTypeError",
 			);
 		}
@@ -972,6 +985,7 @@ export class Range extends AbstractRange {
 		while (cur !== null) {
 			if (
 				cur._nodeType !== NODE_TEXT &&
+				cur._nodeType !== NODE_CDATA_SECTION &&
 				isPartiallyContainedInRange(cur, sc, ec)
 			) {
 				throw new DOMException(
@@ -1042,10 +1056,12 @@ export class Range extends AbstractRange {
 	insertNode(node: Node): void {
 		const sc = this.startContainer;
 		const scType = sc._nodeType;
+		const scIsText =
+			scType === NODE_TEXT || scType === NODE_CDATA_SECTION;
 		if (
 			scType === NODE_PROCESSING_INSTRUCTION ||
 			scType === NODE_COMMENT ||
-			(scType === NODE_TEXT && sc._parent === null) ||
+			(scIsText && sc._parent === null) ||
 			sc === node
 		) {
 			throw new DOMException(
@@ -1054,10 +1070,10 @@ export class Range extends AbstractRange {
 			);
 		}
 		let referenceNode: Node | null =
-			scType === NODE_TEXT ? sc : sc._childAt(this.startOffset);
+			scIsText ? sc : sc._childAt(this.startOffset);
 		const parent = referenceNode === null ? sc : referenceNode._parent!;
 		parent._ensurePreInsertionValidity(node, referenceNode);
-		if (scType === NODE_TEXT) {
+		if (scIsText) {
 			const text = sc as unknown as import("./character-data.ts").Text;
 			referenceNode = text.splitText(this.startOffset);
 		}
@@ -1080,10 +1096,19 @@ export class Range extends AbstractRange {
 
 	createContextualFragment(fragment: string): DocumentFragment {
 		const sc = this.startContainer;
-		const el =
+		const doc = sc._nodeType === NODE_DOCUMENT ? (sc as unknown as import("./document.ts").Document) : sc._ownerDocument;
+		let el: import("./element.ts").Element | null =
 			sc._nodeType === NODE_ELEMENT
 				? (sc as unknown as import("./element.ts").Element)
 				: sc.parentElement;
+		if (
+			doc !== null &&
+			doc._isHTML &&
+			(el === null ||
+				(el.localName === "html" && el.namespaceURI === "http://www.w3.org/1999/xhtml"))
+		) {
+			el = doc.createElement("body");
+		}
 		if (el !== null && hooks.parseHTMLFragment !== null) {
 			return hooks.parseHTMLFragment(String(fragment), el);
 		}
@@ -1102,6 +1127,8 @@ export class Range extends AbstractRange {
 			return sc._data.slice(this.startOffset, this.endOffset);
 		}
 		const common = this.commonAncestorContainer;
+		const endStop: Node | null =
+			ec instanceof CharacterData ? null : ec._childAt(this.endOffset);
 		let out = "";
 		let cur: Node | null;
 		if (sc instanceof CharacterData) {
@@ -1110,6 +1137,7 @@ export class Range extends AbstractRange {
 			cur = sc._childAt(this.startOffset) ?? nextNodeSkippingSubtree(sc, common);
 		}
 		while (cur !== null) {
+			if (endStop !== null && cur === endStop) break;
 			if (cur._nodeType === NODE_TEXT || cur._nodeType === NODE_CDATA_SECTION) {
 				const text = (cur as CharacterData)._data;
 				if (cur === sc && cur === ec) {
@@ -1124,9 +1152,19 @@ export class Range extends AbstractRange {
 					out += text;
 				}
 			}
-			if (cur === ec) break;
+			if (cur === ec && (ec instanceof CharacterData || this.endOffset === 0)) {
+				break;
+			}
 			const next = nextNodeInTree(cur, common);
 			if (next === null) break;
+			// Stop once traversal leaves the end boundary for non-CharacterData endContainer
+			if (
+				!(ec instanceof CharacterData) &&
+				endStop === null &&
+				comparePoints(next, 0, ec, this.endOffset) >= 0
+			) {
+				break;
+			}
 			cur = next;
 		}
 		return out;

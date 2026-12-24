@@ -38,8 +38,10 @@ import {
 } from "../internal/char.ts";
 import {
 	findMatchingDelim,
+	preprocessCss,
 	readCssEscape,
 	skipCssString,
+	skipCssTrivia,
 	unescapeCss,
 } from "./tokenizer.ts";
 
@@ -60,6 +62,8 @@ const ATTR_SUBSTR = 6; // *=
 
 interface AttrSelector {
 	name: string;
+	namespace: string | null; // null = no namespace, "*" = any namespace
+	hasNamespace: boolean;
 	op: number;
 	value: string;
 	ignoreCase: boolean;
@@ -84,11 +88,13 @@ interface CompoundSelector {
 	tagLower: string | null;
 	namespace: string | null; // undefined/null = any, "" = no namespace
 	hasNamespace: boolean;
-	id: string | null;
+	ids: string[] | null;
 	classes: string[] | null;
 	attrs: AttrSelector[] | null;
 	pseudos: PseudoSelector[] | null;
 	combinator: number; // How this compound connects to the NEXT (rightward) compound
+	hasTypeOrUniversal: boolean;
+	isHasAnchor: boolean;
 }
 
 // Stored RIGHT-TO-LEFT: index 0 is the subject element being matched.
@@ -96,6 +102,92 @@ type CompiledSelector = CompoundSelector[];
 
 const SELECTOR_CACHE_MAX = 512;
 const selectorCache = new Map<string, CompiledSelector[]>();
+
+const HTML_CI_ATTRS = new Set<string>([
+	"accept",
+	"accept-charset",
+	"align",
+	"alink",
+	"axis",
+	"bgcolor",
+	"charset",
+	"checked",
+	"clear",
+	"codetype",
+	"color",
+	"compact",
+	"declare",
+	"defer",
+	"dir",
+	"direction",
+	"disabled",
+	"enctype",
+	"face",
+	"frame",
+	"hreflang",
+	"http-equiv",
+	"lang",
+	"language",
+	"link",
+	"media",
+	"method",
+	"multiple",
+	"nohref",
+	"noresize",
+	"noshade",
+	"nowrap",
+	"readonly",
+	"rel",
+	"rev",
+	"rules",
+	"scope",
+	"scrolling",
+	"selected",
+	"shape",
+	"target",
+	"text",
+	"type",
+	"valign",
+	"valuetype",
+	"vlink",
+]);
+
+const KNOWN_SIMPLE_PSEUDOS = new Set<string>([
+	"root",
+	"scope",
+	"empty",
+	"first-child",
+	"last-child",
+	"only-child",
+	"first-of-type",
+	"last-of-type",
+	"only-of-type",
+	"checked",
+	"disabled",
+	"enabled",
+	"required",
+	"optional",
+	"link",
+	"any-link",
+	"defined",
+	"hover",
+	"active",
+	"focus",
+	"focus-visible",
+	"focus-within",
+	"visited",
+	"target",
+	"placeholder-shown",
+	"read-only",
+	"read-write",
+	"default",
+	"indeterminate",
+	"valid",
+	"invalid",
+	"in-range",
+	"out-of-range",
+	"autofill",
+]);
 
 function isIdentStop(cc: number): boolean {
 	return (
@@ -117,11 +209,36 @@ function isIdentStop(cc: number): boolean {
 		cc === CC_CARET ||
 		cc === CC_DOLLAR ||
 		cc === CC_DQUOTE ||
-		cc === CC_SQUOTE
+		cc === CC_SQUOTE ||
+		cc === 47 /* / */ ||
+		cc === 59 /* ; */ ||
+		cc === 123 /* { */ ||
+		cc === 125 /* } */ ||
+		cc === 33 /* ! */ ||
+		cc === 64 /* @ */ ||
+		cc === 37 /* % */ ||
+		cc === 38 /* & */ ||
+		cc === 63 /* ? */ ||
+		cc === 60 /* < */ ||
+		cc === 96 /* ` */
 	);
 }
 
-function readIdent(s: string, pos: number, end: number): [string, number] {
+function readIdent(
+	s: string,
+	pos: number,
+	end: number,
+	allowLeadingDigit: boolean = false,
+): [string, number] {
+	if (pos >= end) return ["", pos];
+	const c0 = s.charCodeAt(pos);
+	if (!allowLeadingDigit) {
+		if (c0 >= 48 && c0 <= 57) return ["", pos];
+		if (c0 === 45 /* - */ && pos + 1 < end) {
+			const c1 = s.charCodeAt(pos + 1);
+			if (c1 >= 48 && c1 <= 57) return ["", pos];
+		}
+	}
 	let out = "";
 	let chunkStart = pos;
 	let i = pos;
@@ -129,7 +246,7 @@ function readIdent(s: string, pos: number, end: number): [string, number] {
 		const cc = s.charCodeAt(i);
 		if (cc === CC_BACKSLASH) {
 			out += s.slice(chunkStart, i);
-			const [ch, next] = readCssEscape(s, i, end);
+			const [ch, next] = readCssEscape(s, i, end, false);
 			out += ch;
 			i = next;
 			chunkStart = i;
@@ -143,24 +260,22 @@ function readIdent(s: string, pos: number, end: number): [string, number] {
 }
 
 function parseAnPlusB(raw: string): [number, number] | null {
-	const s = asciiLower(raw.trim()).replace(/\s+/g, "");
+	const s = asciiLower(raw.trim());
 	if (s === "odd") return [2, 1];
 	if (s === "even") return [2, 0];
-	const nIdx = s.indexOf("n");
-	if (nIdx === -1) {
-		if (!/^[+-]?\d+$/.test(s)) return null;
-		return [0, parseInt(s, 10)];
+	const m = /^(?:([+-]?\d+)|([+-]?\d*)n(?:\s*([+-])\s*(\d+))?)$/.exec(s);
+	if (m === null) return null;
+	if (m[1] !== undefined) {
+		return [0, parseInt(m[1], 10)];
 	}
-	const aStr = s.slice(0, nIdx);
+	const aStr = m[2];
 	let a: number;
 	if (aStr === "" || aStr === "+") a = 1;
 	else if (aStr === "-") a = -1;
-	else if (/^[+-]?\d+$/.test(aStr)) a = parseInt(aStr, 10);
-	else return null;
-	const bStr = s.slice(nIdx + 1);
-	if (bStr === "") return [a, 0];
-	if (!/^[+-]\d+$/.test(bStr)) return null;
-	return [a, parseInt(bStr, 10)];
+	else a = parseInt(aStr, 10);
+	if (m[3] === undefined) return [a, 0];
+	const bAbs = parseInt(m[4], 10);
+	return [a, m[3] === "-" ? -bAbs : bAbs];
 }
 
 function matchesAnPlusB(index1Based: number, a: number, b: number): boolean {
@@ -172,23 +287,45 @@ function matchesAnPlusB(index1Based: number, a: number, b: number): boolean {
 
 function parseAttrSelector(raw: string): AttrSelector {
 	const len = raw.length;
-	let i = 0;
-	while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
-	// Optional namespace prefix (e.g. xlink|href) - keep local name after '|'
-	let [name, next] = readIdent(raw, i, len);
-	i = next;
-	if (i < len && raw.charCodeAt(i) === CC_PIPE && raw.charCodeAt(i + 1) !== CC_EQ) {
-		i++;
-		[name, next] = readIdent(raw, i, len);
+	let i = skipCssTrivia(raw, 0, len);
+	let hasNamespace = false;
+	let namespace: string | null = null;
+	let name = "";
+
+	if (i < len && raw.charCodeAt(i) === CC_STAR && i + 1 < len && raw.charCodeAt(i + 1) === CC_PIPE && raw.charCodeAt(i + 2) !== CC_EQ) {
+		hasNamespace = true;
+		namespace = "*";
+		i += 2;
+		const [ln, next] = readIdent(raw, i, len);
+		name = ln;
 		i = next;
+	} else if (i < len && raw.charCodeAt(i) === CC_PIPE && raw.charCodeAt(i + 1) !== CC_EQ) {
+		hasNamespace = true;
+		namespace = null;
+		i++;
+		const [ln, next] = readIdent(raw, i, len);
+		name = ln;
+		i = next;
+	} else {
+		let [first, next] = readIdent(raw, i, len);
+		i = next;
+		if (i < len && raw.charCodeAt(i) === CC_PIPE && raw.charCodeAt(i + 1) !== CC_EQ) {
+			throw new DOMException(
+				`Undeclared namespace prefix '${first}' in attribute selector '[${raw}]'.`,
+				"SyntaxError",
+			);
+		}
+		name = first;
 	}
 	if (!name) {
 		throw new DOMException(`Invalid attribute selector '[${raw}]'.`, "SyntaxError");
 	}
-	while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
+	i = skipCssTrivia(raw, i, len);
 	if (i >= len) {
 		return {
 			name,
+			namespace,
+			hasNamespace,
 			op: ATTR_EXISTS,
 			value: "",
 			ignoreCase: false,
@@ -214,7 +351,7 @@ function parseAttrSelector(raw: string): AttrSelector {
 		throw new DOMException(`Invalid attribute selector '[${raw}]'.`, "SyntaxError");
 	}
 
-	while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
+	i = skipCssTrivia(raw, i, len);
 	let value = "";
 	if (i >= len) {
 		throw new DOMException(`Missing value in attribute selector '[${raw}]'.`, "SyntaxError");
@@ -225,7 +362,7 @@ function parseAttrSelector(raw: string): AttrSelector {
 		if (endQuote === i + 1 || raw.charCodeAt(endQuote - 1) !== vcc) {
 			throw new DOMException(`Unterminated string in '[${raw}]'.`, "SyntaxError");
 		}
-		value = unescapeCss(raw.slice(i + 1, endQuote - 1));
+		value = unescapeCss(raw.slice(i + 1, endQuote - 1), true);
 		i = endQuote;
 	} else {
 		const [ident, endPos] = readIdent(raw, i, len);
@@ -235,7 +372,7 @@ function parseAttrSelector(raw: string): AttrSelector {
 		value = ident;
 		i = endPos;
 	}
-	while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
+	i = skipCssTrivia(raw, i, len);
 	let ignoreCase = false;
 	let forceCaseSensitive = false;
 	if (i < len) {
@@ -249,31 +386,48 @@ function parseAttrSelector(raw: string): AttrSelector {
 		} else {
 			throw new DOMException(`Invalid attribute flag in '[${raw}]'.`, "SyntaxError");
 		}
-		while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
+		i = skipCssTrivia(raw, i, len);
 		if (i < len) {
 			throw new DOMException(`Unexpected trailing tokens in '[${raw}]'.`, "SyntaxError");
 		}
 	}
-	return { name, op, value, ignoreCase, forceCaseSensitive };
+	return { name, namespace, hasNamespace, op, value, ignoreCase, forceCaseSensitive };
 }
 
 function parseNthFormula(arg: string, allowOf: boolean): NthFormula {
 	let formulaStr = arg.trim();
 	let ofSelector: CompiledSelector[] | null = null;
 	if (allowOf) {
-		const lower = asciiLower(formulaStr);
-		// Find top-level " of "
-		let depth = 0;
-		for (let i = 0; i < lower.length - 3; i++) {
-			const cc = lower.charCodeAt(i);
-			if (cc === CC_LPAREN) depth++;
-			else if (cc === CC_RPAREN && depth > 0) depth--;
+		// Find top-level " of " skipping strings, comments, (), and []
+		let pDepth = 0;
+		let bDepth = 0;
+		const len = formulaStr.length;
+		for (let i = 0; i < len - 3; i++) {
+			const cc = formulaStr.charCodeAt(i);
+			if (cc === CC_DQUOTE || cc === CC_SQUOTE) {
+				i = skipCssString(formulaStr, i, len) - 1;
+				continue;
+			}
+			if (cc === 47 && i + 1 < len && formulaStr.charCodeAt(i + 1) === CC_STAR) {
+				const close = formulaStr.indexOf("*/", i + 2);
+				i = close === -1 ? len : close + 1;
+				continue;
+			}
+			if (cc === CC_BACKSLASH) {
+				i++;
+				continue;
+			}
+			if (cc === CC_LPAREN) pDepth++;
+			else if (cc === CC_RPAREN && pDepth > 0) pDepth--;
+			else if (cc === CC_LBRACKET) bDepth++;
+			else if (cc === CC_RBRACKET && bDepth > 0) bDepth--;
 			else if (
-				depth === 0 &&
+				pDepth === 0 &&
+				bDepth === 0 &&
 				isAsciiWhitespace(cc) &&
-				lower.charCodeAt(i + 1) === 111 /* o */ &&
-				lower.charCodeAt(i + 2) === 102 /* f */ &&
-				isAsciiWhitespace(lower.charCodeAt(i + 3))
+				(formulaStr.charCodeAt(i + 1) | 0x20) === 111 /* o */ &&
+				(formulaStr.charCodeAt(i + 2) | 0x20) === 102 /* f */ &&
+				isAsciiWhitespace(formulaStr.charCodeAt(i + 3))
 			) {
 				ofSelector = compileSelectorList(formulaStr.slice(i + 4).trim());
 				formulaStr = formulaStr.slice(0, i).trim();
@@ -294,11 +448,13 @@ function createCompound(): CompoundSelector {
 		tagLower: null,
 		namespace: null,
 		hasNamespace: false,
-		id: null,
+		ids: null,
 		classes: null,
 		attrs: null,
 		pseudos: null,
 		combinator: COMB_NONE,
+		hasTypeOrUniversal: false,
+		isHasAnchor: false,
 	};
 }
 
@@ -306,19 +462,41 @@ function isCompoundEmpty(c: CompoundSelector): boolean {
 	return (
 		c.tag === null &&
 		!c.hasNamespace &&
-		c.id === null &&
+		!c.hasTypeOrUniversal &&
+		!c.isHasAnchor &&
+		c.ids === null &&
 		c.classes === null &&
 		c.attrs === null &&
 		c.pseudos === null
 	);
 }
 
-function parseComplexSelector(s: string, start: number, end: number): CompiledSelector {
+function compileForgivingSelectorList(raw: string): CompiledSelector[] {
+	const trimmed = raw.trim();
+	if (!trimmed) return [];
+	const parts = splitSelectorList(trimmed);
+	const out: CompiledSelector[] = [];
+	for (let i = 0; i < parts.length; i++) {
+		try {
+			out.push(parseComplexSelector(parts[i], 0, parts[i].length, false, false));
+		} catch {
+			// Forgiving selector list silently drops invalid items.
+		}
+	}
+	return out;
+}
+
+function parseComplexSelector(
+	s: string,
+	start: number,
+	end: number,
+	inNot: boolean = false,
+	inHas: boolean = false,
+): CompiledSelector {
 	const compounds: CompoundSelector[] = [];
 	let current = createCompound();
 	let hasAny = false;
-	let i = start;
-	while (i < end && isAsciiWhitespace(s.charCodeAt(i))) i++;
+	let i = skipCssTrivia(s, start, end);
 	if (i >= end) {
 		throw new DOMException("Empty selector.", "SyntaxError");
 	}
@@ -326,16 +504,14 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 	let pendingComb = COMB_NONE;
 
 	while (i < end) {
-		let sawSpace = false;
-		while (i < end && isAsciiWhitespace(s.charCodeAt(i))) {
-			sawSpace = true;
-			i++;
-		}
+		const beforeSkip = i;
+		i = skipCssTrivia(s, i, end);
+		const sawSpace = i > beforeSkip;
 		if (i >= end) break;
 
 		const cc = s.charCodeAt(i);
 		if (cc === CC_GT || cc === CC_PLUS || cc === CC_TILDE) {
-			if (!hasAny) {
+			if (!hasAny || (pendingComb !== COMB_NONE && pendingComb !== COMB_DESCENDANT)) {
 				throw new DOMException(`Unexpected combinator '${s[i]}'.`, "SyntaxError");
 			}
 			pendingComb =
@@ -344,8 +520,7 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 					: cc === CC_PLUS
 						? COMB_NEXT_SIBLING
 						: COMB_SUBSEQ_SIBLING;
-			i++;
-			while (i < end && isAsciiWhitespace(s.charCodeAt(i))) i++;
+			i = skipCssTrivia(s, i + 1, end);
 			if (i >= end) {
 				throw new DOMException("Dangling combinator.", "SyntaxError");
 			}
@@ -365,8 +540,15 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 		}
 
 		if (cc === CC_STAR) {
+			if (hasAny) {
+				throw new DOMException("Misplaced universal selector '*'.", "SyntaxError");
+			}
 			hasAny = true;
+			current.hasTypeOrUniversal = true;
 			if (i + 1 < end && s.charCodeAt(i + 1) === CC_PIPE) {
+				if (i + 2 < end && s.charCodeAt(i + 2) === CC_PIPE) {
+					throw new DOMException("Column combinator '||' is not supported.", "SyntaxError");
+				}
 				current.hasNamespace = true;
 				current.namespace = "*";
 				i += 2;
@@ -383,7 +565,14 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 				i++;
 			}
 		} else if (cc === CC_PIPE) {
+			if (i + 1 < end && s.charCodeAt(i + 1) === CC_PIPE) {
+				throw new DOMException("Column combinator '||' is not supported.", "SyntaxError");
+			}
+			if (hasAny) {
+				throw new DOMException("Misplaced namespace selector '|'.", "SyntaxError");
+			}
 			hasAny = true;
+			current.hasTypeOrUniversal = true;
 			current.hasNamespace = true;
 			current.namespace = "";
 			i++;
@@ -398,9 +587,10 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 			}
 		} else if (cc === CC_HASH) {
 			hasAny = true;
-			const [id, next] = readIdent(s, i + 1, end);
+			const [id, next] = readIdent(s, i + 1, end, true);
 			if (!id) throw new DOMException("Invalid ID selector.", "SyntaxError");
-			current.id = id;
+			if (current.ids === null) current.ids = [id];
+			else current.ids.push(id);
 			i = next;
 		} else if (cc === CC_DOT) {
 			hasAny = true;
@@ -431,9 +621,11 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 			const name = asciiLower(pName);
 			i = next;
 			let arg = "";
+			let hasParen = false;
 			let sub: CompiledSelector[] | null = null;
 			let nth: NthFormula | null = null;
 			if (i < end && s.charCodeAt(i) === CC_LPAREN) {
+				hasParen = true;
 				const close = findMatchingDelim(s, i, CC_LPAREN, CC_RPAREN, end);
 				if (close === -1) {
 					throw new DOMException(`Unclosed pseudo-class ':${name}('.`, "SyntaxError");
@@ -442,34 +634,74 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 				i = close + 1;
 			}
 			if (isPseudoElement) {
-				// Pseudo-elements never match elements in querySelector
+				if (inNot) {
+					throw new DOMException(
+						`Pseudo-element '::${name}' is not allowed inside :not().`,
+						"SyntaxError",
+					);
+				}
 				if (current.pseudos === null) current.pseudos = [];
 				current.pseudos.push({ name: "::" + name, arg, sub: null, nth: null });
-			} else {
-				if (
-					name === "not" ||
-					name === "is" ||
-					name === "where" ||
-					name === "matches"
-				) {
-					sub = compileSelectorList(arg);
-				} else if (name === "has") {
-					sub = compileRelativeSelectorList(arg);
-				} else if (
-					name === "nth-child" ||
-					name === "nth-last-child"
-				) {
-					nth = parseNthFormula(arg, true);
-				} else if (
-					name === "nth-of-type" ||
-					name === "nth-last-of-type"
-				) {
-					nth = parseNthFormula(arg, false);
+			} else if (name === "not") {
+				if (!hasParen) throw new DOMException("':not' requires arguments.", "SyntaxError");
+				const parts = splitSelectorList(arg);
+				if (!arg || parts.length === 0) {
+					throw new DOMException("Empty :not() selector.", "SyntaxError");
+				}
+				sub = new Array(parts.length);
+				for (let k = 0; k < parts.length; k++) {
+					sub[k] = parseComplexSelector(parts[k], 0, parts[k].length, true, inHas);
 				}
 				if (current.pseudos === null) current.pseudos = [];
 				current.pseudos.push({ name, arg, sub, nth });
+			} else if (name === "is" || name === "where" || name === "matches") {
+				if (!hasParen) throw new DOMException(`':${name}' requires arguments.`, "SyntaxError");
+				sub = compileForgivingSelectorList(arg);
+				if (current.pseudos === null) current.pseudos = [];
+				current.pseudos.push({ name, arg, sub, nth });
+			} else if (name === "has") {
+				if (!hasParen) throw new DOMException("':has' requires arguments.", "SyntaxError");
+				if (inHas) {
+					throw new DOMException("Nested :has() selectors are not allowed.", "SyntaxError");
+				}
+				sub = compileRelativeSelectorList(arg);
+				if (current.pseudos === null) current.pseudos = [];
+				current.pseudos.push({ name, arg, sub, nth });
+			} else if (name === "nth-child" || name === "nth-last-child") {
+				if (!hasParen) throw new DOMException(`':${name}' requires arguments.`, "SyntaxError");
+				nth = parseNthFormula(arg, true);
+				if (current.pseudos === null) current.pseudos = [];
+				current.pseudos.push({ name, arg, sub, nth });
+			} else if (name === "nth-of-type" || name === "nth-last-of-type") {
+				if (!hasParen) throw new DOMException(`':${name}' requires arguments.`, "SyntaxError");
+				nth = parseNthFormula(arg, false);
+				if (current.pseudos === null) current.pseudos = [];
+				current.pseudos.push({ name, arg, sub, nth });
+			} else if (name === "lang") {
+				if (!hasParen || !arg) {
+					throw new DOMException("':lang' requires arguments.", "SyntaxError");
+				}
+				if (current.pseudos === null) current.pseudos = [];
+				current.pseudos.push({ name, arg, sub, nth });
+			} else if (KNOWN_SIMPLE_PSEUDOS.has(name)) {
+				if (hasParen) {
+					throw new DOMException(
+						`Pseudo-class ':${name}' does not accept arguments.`,
+						"SyntaxError",
+					);
+				}
+				if (current.pseudos === null) current.pseudos = [];
+				current.pseudos.push({ name, arg, sub, nth });
+			} else {
+				throw new DOMException(`Unknown pseudo-class ':${name}'.`, "SyntaxError");
 			}
 		} else {
+			if (hasAny) {
+				throw new DOMException(
+					`Unexpected type selector at '${s.slice(i)}'.`,
+					"SyntaxError",
+				);
+			}
 			const [ident, next] = readIdent(s, i, end);
 			if (!ident) {
 				throw new DOMException(
@@ -478,28 +710,20 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 				);
 			}
 			hasAny = true;
+			current.hasTypeOrUniversal = true;
 			if (next < end && s.charCodeAt(next) === CC_PIPE) {
-				current.hasNamespace = true;
-				current.namespace = ident;
-				i = next + 1;
-				if (i < end && s.charCodeAt(i) === CC_STAR) {
-					i++;
-				} else {
-					const [tag, tagNext] = readIdent(s, i, end);
-					if (!tag) throw new DOMException("Invalid tag after namespace.", "SyntaxError");
-					current.tag = tag;
-					current.tagLower = asciiLower(tag);
-					i = tagNext;
-				}
-			} else {
-				current.tag = ident;
-				current.tagLower = asciiLower(ident);
-				i = next;
+				throw new DOMException(
+					`Undeclared namespace prefix '${ident}' in selector '${s}'.`,
+					"SyntaxError",
+				);
 			}
+			current.tag = ident;
+			current.tagLower = asciiLower(ident);
+			i = next;
 		}
 	}
 
-	if (pendingComb !== COMB_NONE || !hasAny || isCompoundEmpty(current) && compounds.length > 0 && !hasAny) {
+	if (pendingComb !== COMB_NONE || !hasAny || (isCompoundEmpty(current) && compounds.length > 0)) {
 		throw new DOMException(`Invalid selector '${s}'.`, "SyntaxError");
 	}
 	compounds.push(current);
@@ -514,11 +738,13 @@ function parseComplexSelector(s: string, start: number, end: number): CompiledSe
 			tagLower: comp.tagLower,
 			namespace: comp.namespace,
 			hasNamespace: comp.hasNamespace,
-			id: comp.id,
+			ids: comp.ids,
 			classes: comp.classes,
 			attrs: comp.attrs,
 			pseudos: comp.pseudos,
 			combinator: idx > 0 ? compounds[idx - 1].combinator : COMB_NONE,
+			hasTypeOrUniversal: comp.hasTypeOrUniversal,
+			isHasAnchor: comp.isHasAnchor,
 		};
 	}
 	return rtl;
@@ -528,15 +754,28 @@ function compileRelativeSelectorList(raw: string): CompiledSelector[] {
 	const parts = splitSelectorList(raw);
 	const out: CompiledSelector[] = [];
 	for (let i = 0; i < parts.length; i++) {
-		let p = parts[i].trim();
+		const p = parts[i].trim();
 		if (!p) throw new DOMException("Empty :has() selector.", "SyntaxError");
-		const first = p[0];
-		if (first === ">" || first === "+" || first === "~") {
-			p = ":scope " + p;
-		} else {
-			p = ":scope " + p;
+		const first = p.charCodeAt(0);
+		let comb = COMB_DESCENDANT;
+		let restStart = 0;
+		if (first === CC_GT) {
+			comb = COMB_CHILD;
+			restStart = 1;
+		} else if (first === CC_PLUS) {
+			comb = COMB_NEXT_SIBLING;
+			restStart = 1;
+		} else if (first === CC_TILDE) {
+			comb = COMB_SUBSEQ_SIBLING;
+			restStart = 1;
 		}
-		out.push(parseComplexSelector(p, 0, p.length));
+		const rel = parseComplexSelector(p, restStart, p.length, false, true);
+		const anchor = createCompound();
+		anchor.isHasAnchor = true;
+		// Attach combinator onto the leftmost compound of `rel`
+		rel[rel.length - 1].combinator = comb;
+		rel.push(anchor);
+		out.push(rel);
 	}
 	return out;
 }
@@ -551,6 +790,11 @@ function splitSelectorList(s: string): string[] {
 		const cc = s.charCodeAt(i);
 		if (cc === CC_DQUOTE || cc === CC_SQUOTE) {
 			i = skipCssString(s, i, len) - 1;
+			continue;
+		}
+		if (cc === 47 && i + 1 < len && s.charCodeAt(i + 1) === CC_STAR) {
+			const close = s.indexOf("*/", i + 2);
+			i = close === -1 ? len : close + 1;
 			continue;
 		}
 		if (cc === CC_BACKSLASH) {
@@ -571,7 +815,7 @@ function splitSelectorList(s: string): string[] {
 }
 
 export function compileSelectorList(selector: string): CompiledSelector[] {
-	const str = String(selector);
+	const str = preprocessCss(String(selector));
 	const cached = selectorCache.get(str);
 	if (cached !== undefined) return cached;
 
@@ -582,7 +826,7 @@ export function compileSelectorList(selector: string): CompiledSelector[] {
 	const parts = splitSelectorList(trimmed);
 	const list: CompiledSelector[] = new Array(parts.length);
 	for (let i = 0; i < parts.length; i++) {
-		list[i] = parseComplexSelector(parts[i], 0, parts[i].length);
+		list[i] = parseComplexSelector(parts[i], 0, parts[i].length, false, false);
 	}
 
 	if (selectorCache.size >= SELECTOR_CACHE_MAX) {
@@ -630,30 +874,137 @@ function matchAttrValue(
 	}
 }
 
-function getAttrForSelector(el: Element, name: string): string | null {
+function getAttrForSelector(el: Element, attr: AttrSelector): string | null {
 	const isHTML = el._isHTMLElementInHTMLDoc();
-	const targetName = isHTML ? asciiLower(name) : name;
+	const targetName = isHTML ? asciiLower(attr.name) : attr.name;
 	const attrs = el._attrs;
 	for (let i = 0; i < attrs.length; i++) {
 		const a = attrs[i];
-		if (a.localName === targetName) return a._value;
+		if (a.localName !== targetName) continue;
+		if (attr.hasNamespace) {
+			if (attr.namespace === "*") return a._value;
+			if (a.namespaceURI === attr.namespace) return a._value;
+			continue;
+		}
+		if (a.namespaceURI === null) return a._value;
 	}
 	return null;
+}
+
+function isFormControlDisabled(el: Element): boolean {
+	if (el.namespaceURI !== HTML_NAMESPACE) return false;
+	const ln = el.localName;
+	if (
+		ln === "button" ||
+		ln === "input" ||
+		ln === "select" ||
+		ln === "textarea" ||
+		ln === "option" ||
+		ln === "optgroup" ||
+		ln === "fieldset"
+	) {
+		if (el.hasAttribute("disabled")) return true;
+		if (ln === "option") {
+			const parent = el.parentElement;
+			if (
+				parent !== null &&
+				parent.namespaceURI === HTML_NAMESPACE &&
+				parent.localName === "optgroup" &&
+				parent.hasAttribute("disabled")
+			) {
+				return true;
+			}
+		}
+		// Check ancestor <fieldset disabled> (excluding its first <legend> child)
+		if (ln !== "option" && ln !== "optgroup" && ln !== "fieldset") {
+			let prev: Element = el;
+			let anc = el.parentElement;
+			while (anc !== null) {
+				if (
+					anc.namespaceURI === HTML_NAMESPACE &&
+					anc.localName === "fieldset" &&
+					anc.hasAttribute("disabled")
+				) {
+					let firstLegend: Element | null = null;
+					let c = anc._first;
+					while (c !== null) {
+						if (
+							c._nodeType === NODE_ELEMENT &&
+							(c as Element).namespaceURI === HTML_NAMESPACE &&
+							(c as Element).localName === "legend"
+						) {
+							firstLegend = c as Element;
+							break;
+						}
+						c = c._next;
+					}
+					if (firstLegend === null || prev !== firstLegend) {
+						return true;
+					}
+				}
+				prev = anc;
+				anc = anc.parentElement;
+			}
+		}
+	}
+	return false;
+}
+
+function isFormControlElement(el: Element): boolean {
+	if (el.namespaceURI !== HTML_NAMESPACE) return false;
+	const ln = el.localName;
+	return (
+		ln === "button" ||
+		ln === "input" ||
+		ln === "select" ||
+		ln === "textarea" ||
+		ln === "option" ||
+		ln === "optgroup" ||
+		ln === "fieldset"
+	);
+}
+
+function matchLangRange(lang: string, range: string): boolean {
+	if (range === "*") return lang.length > 0;
+	const l = asciiLower(lang);
+	const r = asciiLower(range);
+	if (r.indexOf("*") === -1) {
+		return l === r || l.startsWith(r + "-");
+	}
+	const rParts = r.split("-");
+	const lParts = l.split("-");
+	if (rParts[0] !== "*" && lParts[0] !== rParts[0]) return false;
+	let li = 1;
+	for (let ri = 1; ri < rParts.length; ri++) {
+		if (rParts[ri] === "*") continue;
+		while (li < lParts.length && lParts[li] !== rParts[ri]) li++;
+		if (li >= lParts.length) return false;
+		li++;
+	}
+	return true;
 }
 
 function matchPseudo(
 	el: Element,
 	pseudo: PseudoSelector,
 	scopeRoot: Node | null,
+	hasAnchor: Node | null,
 ): boolean {
 	const name = pseudo.name;
 	switch (name) {
 		case "root":
 			return el._parent !== null && el._parent._nodeType === 9;
 		case "scope":
-			return scopeRoot !== null
-				? el === scopeRoot
-				: el._parent !== null && el._parent._nodeType === 9;
+			if (scopeRoot !== null) {
+				if (scopeRoot._nodeType === 9) {
+					return el._parent === scopeRoot;
+				}
+				if (scopeRoot._nodeType === 11) {
+					return false;
+				}
+				return el === scopeRoot;
+			}
+			return el._parent !== null && el._parent._nodeType === 9;
 		case "empty": {
 			let c = el._first;
 			while (c !== null) {
@@ -718,14 +1069,14 @@ function matchPseudo(
 		}
 		case "only-of-type":
 			return (
-				matchPseudo(el, { name: "first-of-type", arg: "", sub: null, nth: null }, scopeRoot) &&
-				matchPseudo(el, { name: "last-of-type", arg: "", sub: null, nth: null }, scopeRoot)
+				matchPseudo(el, { name: "first-of-type", arg: "", sub: null, nth: null }, scopeRoot, hasAnchor) &&
+				matchPseudo(el, { name: "last-of-type", arg: "", sub: null, nth: null }, scopeRoot, hasAnchor)
 			);
 		case "nth-child":
 		case "nth-last-child": {
 			if (el._parent === null || pseudo.nth === null) return false;
 			const { a, b, ofSelector } = pseudo.nth;
-			if (ofSelector !== null && !matchCompiledList(el, ofSelector, scopeRoot)) {
+			if (ofSelector !== null && !matchCompiledList(el, ofSelector, scopeRoot, hasAnchor)) {
 				return false;
 			}
 			const fromEnd = name === "nth-last-child";
@@ -735,7 +1086,7 @@ function matchPseudo(
 				if (sib._nodeType === NODE_ELEMENT) {
 					if (
 						ofSelector === null ||
-						matchCompiledList(sib as unknown as Element, ofSelector, scopeRoot)
+						matchCompiledList(sib as unknown as Element, ofSelector, scopeRoot, hasAnchor)
 					) {
 						idx++;
 					}
@@ -763,18 +1114,18 @@ function matchPseudo(
 			return matchesAnPlusB(idx, pseudo.nth.a, pseudo.nth.b);
 		}
 		case "not":
-			return pseudo.sub !== null && !matchCompiledList(el, pseudo.sub, scopeRoot);
+			return pseudo.sub !== null && !matchCompiledList(el, pseudo.sub, scopeRoot, hasAnchor);
 		case "is":
 		case "where":
 		case "matches":
-			return pseudo.sub !== null && matchCompiledList(el, pseudo.sub, scopeRoot);
+			return pseudo.sub !== null && matchCompiledList(el, pseudo.sub, scopeRoot, hasAnchor);
 		case "has": {
 			if (pseudo.sub === null) return false;
-			// Check descendants and following siblings
+			// Check descendants of `el` and following siblings (including their subtrees)
 			let cur: Node | null = el._first;
 			while (cur !== null) {
 				if (cur._nodeType === NODE_ELEMENT) {
-					if (matchCompiledList(cur as unknown as Element, pseudo.sub, el)) {
+					if (matchCompiledList(cur as unknown as Element, pseudo.sub, scopeRoot, el)) {
 						return true;
 					}
 					if (cur._first !== null) {
@@ -791,8 +1142,25 @@ function matchPseudo(
 			let sib = el._next;
 			while (sib !== null) {
 				if (sib._nodeType === NODE_ELEMENT) {
-					if (matchCompiledList(sib as unknown as Element, pseudo.sub, el)) {
+					if (matchCompiledList(sib as unknown as Element, pseudo.sub, scopeRoot, el)) {
 						return true;
+					}
+					let desc: Node | null = sib._first;
+					while (desc !== null) {
+						if (desc._nodeType === NODE_ELEMENT) {
+							if (matchCompiledList(desc as unknown as Element, pseudo.sub, scopeRoot, el)) {
+								return true;
+							}
+							if (desc._first !== null) {
+								desc = desc._first;
+								continue;
+							}
+						}
+						while (desc !== null && desc !== sib && desc._next === null) {
+							desc = desc._parent;
+						}
+						if (desc === null || desc === sib) break;
+						desc = desc._next;
 					}
 				}
 				sib = sib._next;
@@ -800,29 +1168,42 @@ function matchPseudo(
 			return false;
 		}
 		case "checked": {
-			const checked = (el as unknown as { checked?: boolean }).checked;
-			const selected = (el as unknown as { selected?: boolean }).selected;
-			return Boolean(
-				checked || selected || el.hasAttribute("checked") || el.hasAttribute("selected"),
-			);
+			if (el.namespaceURI !== HTML_NAMESPACE) return false;
+			if (el.localName === "input") {
+				const input = el as unknown as {
+					type: string;
+					_checkedState?: boolean | null;
+					checked?: boolean;
+				};
+				const t = asciiLower(input.type ?? "");
+				if (t !== "checkbox" && t !== "radio") return false;
+				return input._checkedState !== null && input._checkedState !== undefined
+					? input._checkedState
+					: el.hasAttribute("checked");
+			}
+			if (el.localName === "option") {
+				const opt = el as unknown as { _selectedState?: boolean | null };
+				return opt._selectedState !== null && opt._selectedState !== undefined
+					? opt._selectedState
+					: el.hasAttribute("selected");
+			}
+			return false;
 		}
 		case "disabled":
-			return el.hasAttribute("disabled");
+			return isFormControlDisabled(el);
 		case "enabled":
-			return (
-				!el.hasAttribute("disabled") &&
-				(el.localName === "button" ||
-					el.localName === "input" ||
-					el.localName === "select" ||
-					el.localName === "textarea" ||
-					el.localName === "option" ||
-					el.localName === "optgroup" ||
-					el.localName === "fieldset")
-			);
+			return isFormControlElement(el) && !isFormControlDisabled(el);
 		case "required":
-			return el.hasAttribute("required");
+			return (
+				el.namespaceURI === HTML_NAMESPACE &&
+				(el.localName === "input" ||
+					el.localName === "select" ||
+					el.localName === "textarea") &&
+				el.hasAttribute("required")
+			);
 		case "optional":
 			return (
+				el.namespaceURI === HTML_NAMESPACE &&
 				!el.hasAttribute("required") &&
 				(el.localName === "input" ||
 					el.localName === "select" ||
@@ -831,22 +1212,43 @@ function matchPseudo(
 		case "link":
 		case "any-link":
 			return (
+				el.namespaceURI === HTML_NAMESPACE &&
 				(el.localName === "a" || el.localName === "area") &&
 				el.hasAttribute("href")
 			);
 		case "defined":
 			return true;
 		case "lang": {
-			const target = asciiLower(pseudo.arg.replace(/^["']|["']$/g, "").trim());
-			if (!target) return false;
+			const ranges = splitSelectorList(pseudo.arg);
+			if (ranges.length === 0) return false;
+			let elLang: string | null = null;
 			let cur: Element | null = el;
 			while (cur !== null) {
+				const xmlLang = cur.getAttributeNS("http://www.w3.org/XML/1998/namespace", "lang");
+				if (xmlLang !== null) {
+					elLang = xmlLang;
+					break;
+				}
 				const lang = cur.getAttribute("lang");
 				if (lang !== null) {
-					const l = asciiLower(lang);
-					return l === target || l.startsWith(target + "-");
+					elLang = lang;
+					break;
 				}
 				cur = cur.parentElement;
+			}
+			if (elLang === null) return false;
+			for (let r = 0; r < ranges.length; r++) {
+				let range = ranges[r].trim();
+				if (
+					range.length >= 2 &&
+					((range[0] === '"' && range[range.length - 1] === '"') ||
+						(range[0] === "'" && range[range.length - 1] === "'"))
+				) {
+					range = unescapeCss(range.slice(1, -1), true);
+				} else {
+					range = unescapeCss(range, false);
+				}
+				if (range && matchLangRange(elLang, range)) return true;
 			}
 			return false;
 		}
@@ -859,17 +1261,32 @@ function matchCompound(
 	el: Element,
 	comp: CompoundSelector,
 	scopeRoot: Node | null,
+	hasAnchor: Node | null,
 ): boolean {
+	if (comp.isHasAnchor) {
+		return el === hasAnchor;
+	}
+
+	const isQuirks = el._ownerDocument?._quirksMode === "quirks";
+
 	// Fast ID check first (highest selectivity)
-	if (comp.id !== null && el._id !== comp.id) return false;
+	if (comp.ids !== null) {
+		const ids = comp.ids;
+		for (let i = 0; i < ids.length; i++) {
+			if (isQuirks) {
+				if (!asciiEqualIgnoreCase(el._id, ids[i])) return false;
+			} else if (el._id !== ids[i]) {
+				return false;
+			}
+		}
+	}
 
 	// Tag name check
 	if (comp.tag !== null) {
 		if (el.namespaceURI === HTML_NAMESPACE && el._ownerDocument?._isHTML) {
-			if (el.localName !== comp.tagLower) return false;
-		} else if (el.localName !== comp.tag) {
 			if (!asciiEqualIgnoreCase(el.localName, comp.tagLower!)) return false;
-			if (!el._isHTMLElementInHTMLDoc()) return false;
+		} else if (el.localName !== comp.tag) {
+			return false;
 		}
 	}
 
@@ -888,19 +1305,33 @@ function matchCompound(
 		const needed = comp.classes;
 		if (elClasses.length < needed.length) return false;
 		for (let i = 0; i < needed.length; i++) {
-			if (elClasses.indexOf(needed[i]) === -1) return false;
+			if (isQuirks) {
+				let found = false;
+				for (let j = 0; j < elClasses.length; j++) {
+					if (asciiEqualIgnoreCase(elClasses[j], needed[i])) {
+						found = true;
+						break;
+					}
+				}
+				if (!found) return false;
+			} else if (elClasses.indexOf(needed[i]) === -1) {
+				return false;
+			}
 		}
 	}
 
 	// Attributes check
 	if (comp.attrs !== null) {
 		const attrs = comp.attrs;
+		const isHTML = el._isHTMLElementInHTMLDoc();
 		for (let i = 0; i < attrs.length; i++) {
 			const a = attrs[i];
-			const val = getAttrForSelector(el, a.name);
+			const val = getAttrForSelector(el, a);
 			if (val === null) return false;
 			if (a.op !== ATTR_EXISTS) {
-				const ci = a.ignoreCase && !a.forceCaseSensitive;
+				const ci =
+					!a.forceCaseSensitive &&
+					(a.ignoreCase || (isHTML && HTML_CI_ATTRS.has(asciiLower(a.name))));
 				if (!matchAttrValue(val, a.value, a.op, ci)) return false;
 			}
 		}
@@ -910,7 +1341,7 @@ function matchCompound(
 	if (comp.pseudos !== null) {
 		const pseudos = comp.pseudos;
 		for (let i = 0; i < pseudos.length; i++) {
-			if (!matchPseudo(el, pseudos[i], scopeRoot)) return false;
+			if (!matchPseudo(el, pseudos[i], scopeRoot, hasAnchor)) return false;
 		}
 	}
 
@@ -922,34 +1353,68 @@ function matchCompiled(
 	selector: CompiledSelector,
 	step: number,
 	scopeRoot: Node | null,
+	hasAnchor: Node | null,
 ): boolean {
 	const comp = selector[step];
-	if (!matchCompound(el, comp, scopeRoot)) return false;
+	if (!matchCompound(el, comp, scopeRoot, hasAnchor)) return false;
 	const comb = comp.combinator;
 	if (comb === COMB_NONE) return true;
 
 	if (comb === COMB_CHILD) {
 		const parent = el.parentElement;
-		if (parent === null) return false;
-		return matchCompiled(parent, selector, step + 1, scopeRoot);
+		if (parent === null) {
+			const nextComp = selector[step + 1];
+			if (
+				scopeRoot !== null &&
+				scopeRoot._nodeType === 11 &&
+				el._parent === scopeRoot &&
+				nextComp.combinator === COMB_NONE &&
+				nextComp.tag === null &&
+				nextComp.ids === null &&
+				nextComp.classes === null &&
+				nextComp.attrs === null &&
+				nextComp.pseudos !== null &&
+				nextComp.pseudos.length === 1 &&
+				nextComp.pseudos[0].name === "scope"
+			) {
+				return true;
+			}
+			return false;
+		}
+		return matchCompiled(parent, selector, step + 1, scopeRoot, hasAnchor);
 	}
 	if (comb === COMB_DESCENDANT) {
 		let parent = el.parentElement;
 		while (parent !== null) {
-			if (matchCompiled(parent, selector, step + 1, scopeRoot)) return true;
+			if (matchCompiled(parent, selector, step + 1, scopeRoot, hasAnchor)) return true;
 			parent = parent.parentElement;
+		}
+		const nextComp = selector[step + 1];
+		if (
+			scopeRoot !== null &&
+			scopeRoot._nodeType === 11 &&
+			nextComp.combinator === COMB_NONE &&
+			nextComp.tag === null &&
+			nextComp.ids === null &&
+			nextComp.classes === null &&
+			nextComp.attrs === null &&
+			nextComp.pseudos !== null &&
+			nextComp.pseudos.length === 1 &&
+			nextComp.pseudos[0].name === "scope"
+		) {
+			return true;
 		}
 		return false;
 	}
 	if (comb === COMB_NEXT_SIBLING) {
 		const prev = el.previousElementSibling;
 		if (prev === null) return false;
-		return matchCompiled(prev, selector, step + 1, scopeRoot);
+		return matchCompiled(prev, selector, step + 1, scopeRoot, hasAnchor);
 	}
 	// COMB_SUBSEQ_SIBLING
 	let prev = el.previousElementSibling;
 	while (prev !== null) {
-		if (matchCompiled(prev, selector, step + 1, scopeRoot)) return true;
+		if (matchCompiled(prev, selector, step + 1, scopeRoot, hasAnchor)) return true;
 		prev = prev.previousElementSibling;
 	}
 	return false;
@@ -959,26 +1424,27 @@ function matchCompiledList(
 	el: Element,
 	list: CompiledSelector[],
 	scopeRoot: Node | null,
+	hasAnchor: Node | null,
 ): boolean {
 	for (let i = 0; i < list.length; i++) {
-		if (matchCompiled(el, list[i], 0, scopeRoot)) return true;
+		if (matchCompiled(el, list[i], 0, scopeRoot, hasAnchor)) return true;
 	}
 	return false;
 }
 
 export function matchesSelector(el: Element, selector: string): boolean {
 	const compiled = compileSelectorList(selector);
-	return matchCompiledList(el, compiled, el);
+	return matchCompiledList(el, compiled, el, null);
 }
 
 export function querySelector(root: Node, selector: string): Element | null {
 	const compiled = compileSelectorList(selector);
-	const scopeRoot = root._nodeType === NODE_ELEMENT ? root : null;
+	const scopeRoot = root;
 	let cur: Node | null = root._first;
 	while (cur !== null) {
 		if (cur._nodeType === NODE_ELEMENT) {
 			const el = cur as unknown as Element;
-			if (matchCompiledList(el, compiled, scopeRoot)) return el;
+			if (matchCompiledList(el, compiled, scopeRoot, null)) return el;
 			if (el._first !== null) {
 				cur = el._first;
 				continue;
@@ -995,13 +1461,13 @@ export function querySelector(root: Node, selector: string): Element | null {
 
 export function querySelectorAll(root: Node, selector: string): Element[] {
 	const compiled = compileSelectorList(selector);
-	const scopeRoot = root._nodeType === NODE_ELEMENT ? root : null;
+	const scopeRoot = root;
 	const out: Element[] = [];
 	let cur: Node | null = root._first;
 	while (cur !== null) {
 		if (cur._nodeType === NODE_ELEMENT) {
 			const el = cur as unknown as Element;
-			if (matchCompiledList(el, compiled, scopeRoot)) {
+			if (matchCompiledList(el, compiled, scopeRoot, null)) {
 				out.push(el);
 			}
 			if (el._first !== null) {

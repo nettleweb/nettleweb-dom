@@ -379,7 +379,10 @@ export class DOMTokenList implements Iterable<string> {
 		if (idx === -1) return false;
 		const newIdx = list.indexOf(newStr);
 		if (newIdx !== -1 && newIdx !== idx) {
-			list.splice(idx, 1);
+			const firstIdx = idx < newIdx ? idx : newIdx;
+			const secondIdx = idx < newIdx ? newIdx : idx;
+			list[firstIdx] = newStr;
+			list.splice(secondIdx, 1);
 		} else {
 			list[idx] = newStr;
 		}

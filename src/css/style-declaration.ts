@@ -2,8 +2,15 @@
 // property access, !important priority tracking, CSS custom properties, and
 // bidirectional sync with Element.style attributes.
 
-import { asciiLower } from "../internal/char.ts";
-import { findTopLevelChar, skipCssTrivia, stripCssComments } from "./tokenizer.ts";
+import { asciiLower, CC_BACKSLASH, CC_DQUOTE, CC_SQUOTE } from "../internal/char.ts";
+import {
+	findTopLevelChar,
+	preprocessCss,
+	skipCssString,
+	skipCssTrivia,
+	stripCssComments,
+	unescapeCss,
+} from "./tokenizer.ts";
 import type { Element } from "../dom/element.ts";
 import type { CSSRule } from "./rules.ts";
 
@@ -53,14 +60,85 @@ function normalizePropertyName(prop: string): string {
 	return asciiLower(prop);
 }
 
+function isValidCssIdent(s: string): boolean {
+	if (s.length === 0) return false;
+	let i = 0;
+	const c0 = s.charCodeAt(0);
+	if (c0 >= 48 && c0 <= 57) return false;
+	if (c0 === 45 /* - */) {
+		if (s.length === 1) return false;
+		const c1 = s.charCodeAt(1);
+		if (c1 >= 48 && c1 <= 57) return false;
+		i = 1;
+	}
+	for (; i < s.length; i++) {
+		const cc = s.charCodeAt(i);
+		if (cc === CC_BACKSLASH) {
+			if (i + 1 >= s.length) return false;
+			i++;
+			continue;
+		}
+		if (
+			(cc >= 65 && cc <= 90) ||
+			(cc >= 97 && cc <= 122) ||
+			(cc >= 48 && cc <= 57) ||
+			cc === 45 ||
+			cc === 95 ||
+			cc >= 128
+		) {
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
+function isCanonicalArrayIndex(prop: string): boolean {
+	if (prop.length === 0) return false;
+	const c0 = prop.charCodeAt(0);
+	if (c0 < 48 || c0 > 57) return false;
+	const n = Number(prop);
+	return n >= 0 && n < 0xffffffff && String(n) === prop;
+}
+
+/**
+ * Find a valid trailing top-level `!important` in a CSS value string.
+ * Returns the index of `!`, or -1 if absent.
+ */
+function findTrailingImportant(value: string): number {
+	const len = value.length;
+	let lastBang = -1;
+	let i = 0;
+	while (i < len) {
+		const cc = value.charCodeAt(i);
+		if (cc === CC_DQUOTE || cc === CC_SQUOTE) {
+			i = skipCssString(value, i, len);
+			continue;
+		}
+		if (cc === CC_BACKSLASH) {
+			i += 2;
+			continue;
+		}
+		if (cc === 33 /* ! */) {
+			lastBang = i;
+		}
+		i++;
+	}
+	if (lastBang === -1) return -1;
+	const tail = value.slice(lastBang + 1).trim();
+	if (asciiLower(tail) !== "important") return -1;
+	return lastBang;
+}
+
 /**
  * Parse a CSS declaration block string into an ordered map of entries.
  */
 export function parseDeclarationsInto(
-	cssText: string,
+	rawCssText: string,
 	target: Map<string, DeclEntry>,
 	order: string[],
 ): void {
+	const cssText = preprocessCss(rawCssText);
 	target.clear();
 	order.length = 0;
 	const len = cssText.length;
@@ -73,27 +151,32 @@ export function parseDeclarationsInto(
 		const colon = findTopLevelChar(cssText, pos, declEnd, 58 /* : */);
 		if (colon !== -1) {
 			const rawName = stripCssComments(cssText, pos, colon).trim();
-			if (rawName.length > 0) {
-				const isCustom = rawName.startsWith("--");
-				const name = isCustom ? rawName : asciiLower(rawName);
-				let value = stripCssComments(cssText, colon + 1, declEnd);
+			if (rawName.length > 0 && isValidCssIdent(rawName)) {
+				const unescapedName = unescapeCss(rawName);
+				const isCustom = unescapedName.startsWith("--");
+				const name = isCustom ? unescapedName : asciiLower(unescapedName);
+				let value = stripCssComments(cssText, colon + 1, declEnd, isCustom ? "" : " ");
 				if (!isCustom) {
 					value = value.trim();
 				}
 				let priority = "";
-				const bangIdx = value.lastIndexOf("!");
+				const bangIdx = findTrailingImportant(value);
 				if (bangIdx !== -1) {
-					const tail = value.slice(bangIdx + 1).trim();
-					if (asciiLower(tail) === "important") {
-						priority = "important";
-						value = value.slice(0, bangIdx).trim();
-					}
+					priority = "important";
+					value = isCustom
+						? value.slice(0, bangIdx).trimEnd()
+						: value.slice(0, bangIdx).trim();
 				}
 				if (value.length > 0 || isCustom) {
-					if (!target.has(name)) {
-						order.push(name);
+					const existing = target.get(name);
+					if (existing !== undefined && existing.priority === "important" && priority !== "important") {
+						// Do not let a non-!important declaration override an !important one.
+					} else {
+						if (existing === undefined) {
+							order.push(name);
+						}
+						target.set(name, { value, priority });
 					}
-					target.set(name, { value, priority });
 				}
 			}
 		}
@@ -125,9 +208,7 @@ export class CSSStyleDeclaration implements Iterable<string> {
 				if (typeof prop === "symbol") {
 					return Reflect.get(obj, prop, receiver);
 				}
-				// Numeric index access
-				const c0 = prop.charCodeAt(0);
-				if (c0 >= 48 && c0 <= 57 && /^\d+$/.test(prop)) {
+				if (isCanonicalArrayIndex(prop)) {
 					const idx = Number(prop);
 					return idx < obj._order.length ? obj._order[idx] : undefined;
 				}
@@ -137,9 +218,41 @@ export class CSSStyleDeclaration implements Iterable<string> {
 				const cssProp = prop.startsWith("--") ? prop : camelToKebab(prop);
 				return obj.getPropertyValue(cssProp);
 			},
+			has(obj, prop) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
+					return Number(prop) < obj._order.length;
+				}
+				return prop in obj;
+			},
+			ownKeys(obj) {
+				const keys = Reflect.ownKeys(obj);
+				for (let i = 0; i < obj._order.length; i++) {
+					const k = String(i);
+					if (!keys.includes(k)) keys.push(k);
+				}
+				return keys;
+			},
+			getOwnPropertyDescriptor(obj, prop) {
+				if (typeof prop === "string" && isCanonicalArrayIndex(prop)) {
+					const idx = Number(prop);
+					if (idx < obj._order.length) {
+						return {
+							value: obj._order[idx],
+							writable: false,
+							enumerable: true,
+							configurable: true,
+						};
+					}
+					return undefined;
+				}
+				return Reflect.getOwnPropertyDescriptor(obj, prop);
+			},
 			set(obj, prop, value, receiver) {
 				if (typeof prop === "symbol" || prop in obj) {
 					return Reflect.set(obj, prop, value, receiver);
+				}
+				if (isCanonicalArrayIndex(prop)) {
+					return true;
 				}
 				const cssProp = prop.startsWith("--") ? prop : camelToKebab(prop);
 				const str = value === null || value === undefined ? "" : String(value);
@@ -224,11 +337,20 @@ export class CSSStyleDeclaration implements Iterable<string> {
 			this.removeProperty(name);
 			return;
 		}
-		const prio =
-			priority && asciiLower(String(priority)) === "important"
-				? "important"
-				: "";
-		const strVal = name.startsWith("--") ? String(value) : String(value).trim();
+		const prioStr = priority === undefined || priority === null ? "" : String(priority);
+		let prio = "";
+		if (prioStr !== "") {
+			if (asciiLower(prioStr) !== "important") return;
+			prio = "important";
+		}
+		const isCustom = name.startsWith("--");
+		const preprocessed = preprocessCss(String(value));
+		const strVal = isCustom ? preprocessed : preprocessed.trim();
+		if (!isCustom && strVal === "") {
+			this.removeProperty(name);
+			return;
+		}
+		if (findTrailingImportant(strVal) !== -1) return;
 		if (!this._map.has(name)) {
 			this._order.push(name);
 		}

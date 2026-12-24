@@ -12,6 +12,9 @@ import {
 	NODE_ELEMENT,
 	NODE_PROCESSING_INSTRUCTION,
 	NODE_TEXT,
+	XLINK_NAMESPACE,
+	XMLNS_NAMESPACE,
+	XML_NAMESPACE,
 } from "../dom/constants.ts";
 
 const VOID_ELEMENTS = new Set<string>([
@@ -43,8 +46,23 @@ const RAW_TEXT_ELEMENTS = new Set<string>([
 	"noembed",
 	"noframes",
 	"plaintext",
-	"noscript",
 ]);
+
+function isLeadingNewlineElement(el: Element): boolean {
+	if (el.namespaceURI !== HTML_NAMESPACE) return false;
+	const ln = el.localName;
+	return ln === "pre" || ln === "textarea" || ln === "listing";
+}
+
+function serializedAttrName(ns: string | null, localName: string): string {
+	if (ns === null) return localName;
+	if (ns === XML_NAMESPACE) return "xml:" + localName;
+	if (ns === XMLNS_NAMESPACE) {
+		return localName === "xmlns" ? "xmlns" : "xmlns:" + localName;
+	}
+	if (ns === XLINK_NAMESPACE) return "xlink:" + localName;
+	return localName;
+}
 
 function escapeHTMLText(s: string): string {
 	let out = "";
@@ -84,17 +102,8 @@ function escapeHTMLAttr(s: string): string {
 function serializeDoctype(node: Node): string {
 	const dt = node as unknown as {
 		name: string;
-		publicId: string;
-		systemId: string;
 	};
-	let out = "<!DOCTYPE " + dt.name;
-	if (dt.publicId) {
-		out += ` PUBLIC "${dt.publicId}"`;
-		if (dt.systemId) out += ` "${dt.systemId}"`;
-	} else if (dt.systemId) {
-		out += ` SYSTEM "${dt.systemId}"`;
-	}
-	return out + ">";
+	return "<!DOCTYPE " + dt.name + ">";
 }
 
 function elementQName(el: Element): string {
@@ -145,7 +154,13 @@ export function serializeHTML(root: Node): string {
 			const attrs = el._attrs;
 			for (let i = 0; i < attrs.length; i++) {
 				const a = attrs[i];
-				out.push(" ", a._name, '="', escapeHTMLAttr(a._value), '"');
+				out.push(
+					" ",
+					serializedAttrName(a.namespaceURI, a.localName),
+					'="',
+					escapeHTMLAttr(a._value),
+					'"',
+				);
 			}
 			out.push(">");
 			if (el.namespaceURI === HTML_NAMESPACE && VOID_ELEMENTS.has(el.localName)) {
@@ -154,6 +169,14 @@ export function serializeHTML(root: Node): string {
 			stack.push({ kind: 1, text: "</" + name + ">" });
 			const templateContent = templateContentOf(el);
 			const src = templateContent !== null ? templateContent : el;
+			if (
+				isLeadingNewlineElement(el) &&
+				src._first !== null &&
+				src._first._nodeType === NODE_TEXT &&
+				(src._first as unknown as { _data: string })._data.charCodeAt(0) === 10
+			) {
+				out.push("\n");
+			}
 			for (let c = src._last; c !== null; c = c._prev) {
 				stack.push({ kind: 0, node: c, parent: el });
 			}
@@ -172,7 +195,7 @@ export function serializeHTML(root: Node): string {
 			out.push("<!--", (node as unknown as { _data: string })._data, "-->");
 		} else if (nt === NODE_PROCESSING_INSTRUCTION) {
 			const pi = node as unknown as { target: string; _data: string };
-			out.push("<?", pi.target, pi._data ? " " + pi._data : "", ">");
+			out.push("<?", pi.target, " ", pi._data, ">");
 		} else if (nt === NODE_DOCUMENT_TYPE) {
 			out.push(serializeDoctype(node));
 		} else if (nt === NODE_DOCUMENT || nt === NODE_DOCUMENT_FRAGMENT) {
@@ -188,6 +211,15 @@ export function serializeHTMLChildren(root: Node): string {
 	const templateContent = templateContentOf(root as Element);
 	const src = templateContent !== null ? templateContent : root;
 	const parts: string[] = [];
+	if (
+		root._nodeType === NODE_ELEMENT &&
+		isLeadingNewlineElement(root as Element) &&
+		src._first !== null &&
+		src._first._nodeType === NODE_TEXT &&
+		(src._first as unknown as { _data: string })._data.charCodeAt(0) === 10
+	) {
+		parts.push("\n");
+	}
 	let c = src._first;
 	while (c !== null) {
 		parts.push(serializeHTML(c));

@@ -62,11 +62,11 @@ function setOf(items: string): Set<string> {
 }
 
 const SPECIAL_HTML = setOf(
-	"address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input keygen li link listing main marquee menu meta nav noembed noframes noscript object ol p param plaintext pre script search section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp",
+	"address applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dialog dir div dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input keygen li link listing main marquee menu meta nav noembed noframes noscript object ol p param plaintext pre script search section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp",
 );
 const FORMATTING_TAGS = setOf("a b big code em font i nobr s small strike strong tt u");
 const BLOCK_END_TAGS = setOf(
-	"address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer header hgroup listing main menu nav ol pre search section select summary ul",
+	"address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer header hgroup listing main menu nav ol pre search section summary ul",
 );
 const IMPLIED_END_TAGS = setOf("dd dt li optgroup option p rb rp rt rtc");
 const HEADINGS = setOf("h1 h2 h3 h4 h5 h6");
@@ -219,6 +219,8 @@ export class HTMLTreeBuilder {
 	framesetOk: boolean = true;
 	fosterParenting: boolean = false;
 	skipNextNewline: boolean = false;
+	pendingTableChars: string[] = [];
+	pendingTableReturnMode: number = M_IN_TABLE;
 	fragment: boolean;
 	contextElement: Element | null;
 	fragmentTarget: DocumentFragment | null = null;
@@ -266,35 +268,46 @@ export class HTMLTreeBuilder {
 			}
 			return;
 		}
-		// Foreign content attribute adjustments.
-		if (rawName === "xmlns") {
-			el._setAttributeFast(XMLNS_NAMESPACE, null, "xmlns", value);
-			return;
-		}
+		// Foreign content attribute adjustments (§13.2.6.1: exact 11 attributes only).
 		let prefix: string | null = null;
 		let local = rawName;
 		let attrNs: string | null = null;
-		const colon = rawName.indexOf(":");
-		if (colon !== -1) {
-			prefix = rawName.slice(0, colon);
-			local = rawName.slice(colon + 1);
-			if (prefix === "xlink") {
+		switch (rawName) {
+			case "xlink:actuate":
+			case "xlink:arcrole":
+			case "xlink:href":
+			case "xlink:role":
+			case "xlink:show":
+			case "xlink:title":
+			case "xlink:type":
+				prefix = "xlink";
+				local = rawName.slice(6);
 				attrNs = XLINK_NAMESPACE;
-			} else if (prefix === "xml") {
+				break;
+			case "xml:lang":
+			case "xml:space":
+				prefix = "xml";
+				local = rawName.slice(4);
 				attrNs = XML_NAMESPACE;
-			} else if (prefix === "xmlns") {
+				break;
+			case "xmlns":
+				prefix = null;
+				local = "xmlns";
 				attrNs = XMLNS_NAMESPACE;
-			}
+				break;
+			case "xmlns:xlink":
+				prefix = "xmlns";
+				local = "xlink";
+				attrNs = XMLNS_NAMESPACE;
+				break;
 		}
 		if (attrNs === null) {
-			prefix = null;
-			local = rawName;
-		}
-		if (ns === SVG_NAMESPACE) {
-			const adj = SVG_ATTR_ADJUST[local];
-			if (adj !== undefined) local = adj;
-		} else if (ns === MATHML_NAMESPACE && local === "definitionurl") {
-			local = "definitionURL";
+			if (ns === SVG_NAMESPACE) {
+				const adj = SVG_ATTR_ADJUST[local];
+				if (adj !== undefined) local = adj;
+			} else if (ns === MATHML_NAMESPACE && local === "definitionurl") {
+				local = "definitionURL";
+			}
 		}
 		if (!el._hasAttrNSFast(attrNs, local)) {
 			el._setAttributeFast(attrNs, prefix, local, value);
@@ -514,10 +527,24 @@ export class HTMLTreeBuilder {
 		}
 	}
 
+	private isForeignScopeBoundary(el: Element): boolean {
+		if (el.namespaceURI === MATHML_NAMESPACE) {
+			return (
+				MATHML_TEXT_INTEGRATION.has(el.localName) ||
+				el.localName === "annotation-xml"
+			);
+		}
+		if (el.namespaceURI === SVG_NAMESPACE) {
+			return SVG_HTML_INTEGRATION.has(el.localName);
+		}
+		return false;
+	}
+
 	private hasInScopeBySet(
 		target: string,
 		boundaries: Set<string>,
 		buttonScope: boolean = false,
+		includeForeignBoundaries: boolean = true,
 	): boolean {
 		for (let i = this.stack.length - 1; i >= 0; i--) {
 			const el = this.stack[i];
@@ -525,8 +552,8 @@ export class HTMLTreeBuilder {
 				if (el.localName === target) return true;
 				if (boundaries.has(el.localName)) return false;
 				if (buttonScope && el.localName === "button") return false;
-			} else if (el.localName === target) {
-				return true;
+			} else if (includeForeignBoundaries && this.isForeignScopeBoundary(el)) {
+				return false;
 			}
 		}
 		return false;
@@ -549,7 +576,7 @@ export class HTMLTreeBuilder {
 
 	private hasInTableScope(target: string): boolean {
 		const set = new Set<string>(["html", "table", "template"]);
-		return this.hasInScopeBySet(target, set);
+		return this.hasInScopeBySet(target, set, false, false);
 	}
 
 	private hasInSelectScope(target: string): boolean {
@@ -560,23 +587,21 @@ export class HTMLTreeBuilder {
 				if (el.localName !== "optgroup" && el.localName !== "option") {
 					return false;
 				}
-			} else if (el.localName === target) {
-				return true;
+			} else {
+				return false;
 			}
 		}
 		return false;
 	}
 
 	private hasElementInScope(el: Element): boolean {
-		const target = el.localName;
 		for (let i = this.stack.length - 1; i >= 0; i--) {
 			const cur = this.stack[i];
 			if (cur === el) return true;
 			if (cur.namespaceURI === HTML_NAMESPACE) {
-				if (cur.localName === target && cur.namespaceURI === el.namespaceURI) {
-					return true;
-				}
 				if (SCOPE_DEFAULT_HTML.has(cur.localName)) return false;
+			} else if (this.isForeignScopeBoundary(cur)) {
+				return false;
 			}
 		}
 		return false;
@@ -699,6 +724,17 @@ export class HTMLTreeBuilder {
 	private adoptionAgency(subject: string): void {
 		const stack = this.stack;
 		const afe = this.formatting;
+		// §13.2.6.4.7 step 1: if current node is subject and not in afe, pop and return.
+		const curTop = this.currentNode();
+		if (
+			curTop !== null &&
+			curTop.namespaceURI === HTML_NAMESPACE &&
+			curTop.localName === subject &&
+			afe.indexOf(curTop) === -1
+		) {
+			stack.pop();
+			return;
+		}
 		for (let outer = 0; outer < 8; outer++) {
 			let fe: Element | null = null;
 			let feAfeIdx = -1;
@@ -766,12 +802,11 @@ export class HTMLTreeBuilder {
 				node = replacement;
 				if (lastNode === fb) {
 					bookmark = nodeAfeIdx + 1;
-				} else {
-					if (lastNode._parent !== null) {
-						lastNode._parent._removeChildFast(lastNode);
-					}
-					node._appendChildFast(lastNode);
 				}
+				if (lastNode._parent !== null) {
+					lastNode._parent._removeChildFast(lastNode);
+				}
+				node._appendChildFast(lastNode);
 				lastNode = node;
 			}
 			if (lastNode._parent !== null) {
@@ -810,9 +845,38 @@ export class HTMLTreeBuilder {
 			(ancestor as Element).namespaceURI === HTML_NAMESPACE
 		) {
 			const el = ancestor as Element;
-			if (TABLE_FOSTER_TARGET.has(el.localName) && ancestor._parent !== null) {
-				ancestor._parent._insertBeforeFast(node, ancestor);
+			const content = templateContent(el);
+			if (content !== null) {
+				content._appendChildFast(node);
 				return;
+			}
+			if (TABLE_FOSTER_TARGET.has(el.localName)) {
+				const startIdx = this.stack.lastIndexOf(el);
+				const from = startIdx === -1 ? this.stack.length - 1 : startIdx;
+				for (let i = from; i >= 0; i--) {
+					const s = this.stack[i];
+					if (s.namespaceURI !== HTML_NAMESPACE) continue;
+					if (s.localName === "template") {
+						const tc = templateContent(s);
+						if (tc !== null) {
+							tc._appendChildFast(node);
+							return;
+						}
+						break;
+					}
+					if (s.localName === "table") {
+						if (s._parent !== null) {
+							s._parent._insertBeforeFast(node, s);
+							return;
+						}
+						if (i > 0) {
+							this.stack[i - 1]._appendChildFast(node);
+							return;
+						}
+						this.doc._appendChildFast(node);
+						return;
+					}
+				}
 			}
 		}
 		ancestor._appendChildFast(node);
@@ -850,7 +914,7 @@ export class HTMLTreeBuilder {
 				pub.startsWith("-//w3c//dtd html 4.01 frameset//") ||
 				pub.startsWith("-//w3c//dtd html 4.01 transitional//")
 			) {
-				if (sys === "") quirks = true;
+				if (!token.hasSystemId && sys === "") quirks = true;
 				else limited = true;
 			} else if (
 				pub.startsWith("-//w3c//dtd xhtml 1.0 frameset//") ||
@@ -881,7 +945,7 @@ export class HTMLTreeBuilder {
 				quirks = true;
 			}
 		}
-		if (!quirks && sys.startsWith("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) {
+		if (!quirks && sys === "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
 			quirks = true;
 		}
 		if (quirks) {
@@ -907,6 +971,21 @@ export class HTMLTreeBuilder {
 			if (node === null) break;
 			const isHTML = node.namespaceURI === HTML_NAMESPACE;
 			const name = isHTML ? node.localName : "";
+			if (name === "select") {
+				if (!last) {
+					for (let j = i - 1; j >= 0; j--) {
+						const anc = this.stack[j];
+						if (anc.namespaceURI !== HTML_NAMESPACE) continue;
+						if (anc.localName === "template") break;
+						if (anc.localName === "table") {
+							this.mode = M_IN_SELECT_IN_TABLE;
+							return;
+						}
+					}
+				}
+				this.mode = M_IN_SELECT;
+				return;
+			}
 			if ((name === "td" || name === "th") && !last) {
 				this.mode = M_IN_CELL;
 				return;
@@ -1099,7 +1178,7 @@ export class HTMLTreeBuilder {
 				this.modeInTable(token);
 				break;
 			case M_IN_TABLE_TEXT:
-				this.modeInTable(token);
+				this.modeInTableText(token);
 				break;
 			case M_IN_CAPTION:
 				this.modeInCaption(token);
@@ -1204,8 +1283,26 @@ export class HTMLTreeBuilder {
 		return el;
 	}
 
+	private consumeLeadingWhitespace(token: HTMLToken): string {
+		if (token.kind !== TOKEN_CHARS) return "";
+		const data = token.data;
+		let i = 0;
+		while (i < data.length) {
+			const cc = data.charCodeAt(i);
+			if (cc !== 9 && cc !== 10 && cc !== 12 && cc !== 13 && cc !== 32) break;
+			i++;
+		}
+		if (i === 0) return "";
+		const ws = data.slice(0, i);
+		token.data = data.slice(i);
+		return ws;
+	}
+
 	private modeInitial(token: HTMLToken): void {
-		if (this.isWhitespaceChars(token)) return;
+		if (token.kind === TOKEN_CHARS) {
+			this.consumeLeadingWhitespace(token);
+			if (token.data.length === 0) return;
+		}
 		if (token.kind === TOKEN_COMMENT) {
 			this.insertCommentAt(this.doc, token.data);
 			return;
@@ -1235,7 +1332,10 @@ export class HTMLTreeBuilder {
 			this.insertPIAtDocument(token);
 			return;
 		}
-		if (this.isWhitespaceChars(token)) return;
+		if (token.kind === TOKEN_CHARS) {
+			this.consumeLeadingWhitespace(token);
+			if (token.data.length === 0) return;
+		}
 		if (token.kind === TOKEN_START_TAG && token.name === "html") {
 			const el = this.createElement(token, HTML_NAMESPACE);
 			this.doc._appendChildFast(el);
@@ -1258,7 +1358,10 @@ export class HTMLTreeBuilder {
 	}
 
 	private modeBeforeHead(token: HTMLToken): void {
-		if (this.isWhitespaceChars(token)) return;
+		if (token.kind === TOKEN_CHARS) {
+			this.consumeLeadingWhitespace(token);
+			if (token.data.length === 0) return;
+		}
 		if (token.kind === TOKEN_COMMENT) {
 			this.insertComment(token.data);
 			return;
@@ -1295,10 +1398,9 @@ export class HTMLTreeBuilder {
 	private processInHeadToken(token: HTMLToken): void {
 		const kind = token.kind;
 		if (kind === TOKEN_CHARS) {
-			if (isAllWhitespaceToken(token.data)) {
-				this.insertText(token.data);
-				return;
-			}
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) this.insertText(ws);
+			if (token.data.length === 0) return;
 			if (this.stack.length > 0) this.stack.pop();
 			this.mode = M_AFTER_HEAD;
 			this.reprocess(token);
@@ -1361,7 +1463,7 @@ export class HTMLTreeBuilder {
 				return;
 			}
 			if (name === "template") {
-				if (!this.hasInScope("template")) return;
+				if (!this.hasOpenTemplateElement()) return;
 				this.generateImpliedEndTags();
 				for (let i = this.stack.length - 1; i >= 0; i--) {
 					const el = this.stack[i];
@@ -1404,8 +1506,12 @@ export class HTMLTreeBuilder {
 			this.mode = M_IN_HEAD;
 			return;
 		}
+		if (token.kind === TOKEN_CHARS) {
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) this.insertText(ws);
+			if (token.data.length === 0) return;
+		}
 		if (
-			this.isWhitespaceChars(token) ||
 			token.kind === TOKEN_COMMENT ||
 			(token.kind === TOKEN_START_TAG &&
 				(token.name === "basefont" || token.name === "bgsound" ||
@@ -1432,9 +1538,10 @@ export class HTMLTreeBuilder {
 	}
 
 	private modeAfterHead(token: HTMLToken): void {
-		if (this.isWhitespaceChars(token)) {
-			this.insertText(token.data);
-			return;
+		if (token.kind === TOKEN_CHARS) {
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) this.insertText(ws);
+			if (token.data.length === 0) return;
 		}
 		if (token.kind === TOKEN_COMMENT) {
 			this.insertComment(token.data);
@@ -1512,7 +1619,7 @@ export class HTMLTreeBuilder {
 		if (token.kind === TOKEN_EOF) {
 			if (this.stack.length > 0) this.stack.pop();
 			this.mode = this.originalMode;
-			this.stopped = false;
+			this.reprocess(token);
 			return;
 		}
 		if (token.kind === TOKEN_END_TAG) {
@@ -1533,7 +1640,10 @@ export class HTMLTreeBuilder {
 		if (kind === TOKEN_CHARS) {
 			let data = token.data;
 			if (data.indexOf("\u0000") !== -1) data = data.replace(/\u0000/g, "");
-			if (data.length === 0) return;
+			if (data.length === 0) {
+				this.skipNextNewline = false;
+				return;
+			}
 			if (this.skipNextNewline) {
 				this.skipNextNewline = false;
 				if (data.charCodeAt(0) === 10) data = data.slice(1);
@@ -1578,7 +1688,7 @@ export class HTMLTreeBuilder {
 		const name = token.name;
 		const ns = HTML_NAMESPACE;
 		if (name === "html") {
-			if (this.hasInScope("template")) return;
+			if (this.hasOpenTemplateElement()) return;
 			const html = this.stack.length > 0 ? this.stack[0] : null;
 			if (html !== null) this.mergeAttrsOnto(html, token);
 			return;
@@ -1593,7 +1703,7 @@ export class HTMLTreeBuilder {
 			return;
 		}
 		if (name === "body") {
-			if (this.stack.length < 2 || this.hasInScope("template")) return;
+			if (this.stack.length < 2 || this.hasOpenTemplateElement()) return;
 			const body = this.stack[1];
 			if (body.namespaceURI !== HTML_NAMESPACE || body.localName !== "body") {
 				return;
@@ -1605,7 +1715,7 @@ export class HTMLTreeBuilder {
 		if (name === "frameset") {
 			if (
 				this.stack.length < 2 || !this.framesetOk ||
-				this.hasInScope("template")
+				this.hasOpenTemplateElement()
 			) {
 				return;
 			}
@@ -1654,7 +1764,7 @@ export class HTMLTreeBuilder {
 			return;
 		}
 		if (name === "form") {
-			const inTemplate = this.hasInScope("template");
+			const inTemplate = this.hasOpenTemplateElement();
 			if (!inTemplate && this.formElement !== null) return;
 			if (this.hasInButtonScope("p")) this.closePElement();
 			const el = this.insertElement(token, HTML_NAMESPACE);
@@ -1808,10 +1918,6 @@ export class HTMLTreeBuilder {
 			return;
 		}
 		if (name === "input") {
-			if (this.isFragmentContextSelect()) return;
-			if (this.hasInScope("select")) {
-				this.popToTag("select");
-			}
 			this.reconstructActiveFormattingElements();
 			this.insertElement(token, HTML_NAMESPACE);
 			if (this.stack.length > 0) this.stack.pop();
@@ -1834,9 +1940,6 @@ export class HTMLTreeBuilder {
 		}
 		if (name === "hr") {
 			if (this.hasInButtonScope("p")) this.closePElement();
-			if (this.hasInScope("select")) {
-				this.generateImpliedEndTags();
-			}
 			this.insertElement(token, HTML_NAMESPACE);
 			if (this.stack.length > 0) this.stack.pop();
 			this.framesetOk = false;
@@ -1878,43 +1981,41 @@ export class HTMLTreeBuilder {
 			return;
 		}
 		if (name === "select") {
-			if (this.isFragmentContextSelect()) return;
-			if (this.hasInScope("select")) {
-				this.popToTag("select");
-				return;
-			}
 			this.reconstructActiveFormattingElements();
 			this.insertElement(token, HTML_NAMESPACE);
 			this.framesetOk = false;
+			if (
+				this.mode === M_IN_TABLE ||
+				this.mode === M_IN_CAPTION ||
+				this.mode === M_IN_TABLE_BODY ||
+				this.mode === M_IN_ROW ||
+				this.mode === M_IN_CELL
+			) {
+				this.mode = M_IN_SELECT_IN_TABLE;
+			} else {
+				this.mode = M_IN_SELECT;
+			}
 			return;
 		}
 		if (name === "option") {
-			if (this.hasInScope("select")) {
-				this.generateImpliedEndTags("optgroup");
-			} else {
-				const cur = this.currentNode();
-				if (
-					cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
-					cur.localName === "option"
-				) {
-					this.stack.pop();
-				}
+			const cur = this.currentNode();
+			if (
+				cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
+				cur.localName === "option"
+			) {
+				this.stack.pop();
 			}
 			this.reconstructActiveFormattingElements();
 			this.insertElement(token, HTML_NAMESPACE);
 			return;
 		}
 		if (name === "optgroup") {
-			if (this.hasInScope("select")) {
-				this.generateImpliedEndTags();
-			} else {
-				const cur = this.currentNode();
-				if (
-					cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
-					cur.localName === "option"
-				) {
-					this.stack.pop();
-				}
+			const cur = this.currentNode();
+			if (
+				cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
+				cur.localName === "option"
+			) {
+				this.stack.pop();
 			}
 			this.reconstructActiveFormattingElements();
 			this.insertElement(token, HTML_NAMESPACE);
@@ -1978,7 +2079,7 @@ export class HTMLTreeBuilder {
 			return;
 		}
 		if (name === "form") {
-			if (this.hasInScope("template")) {
+			if (this.hasOpenTemplateElement()) {
 				if (!this.hasInScope("form")) return;
 				this.generateImpliedEndTags();
 				this.popToTag("form");
@@ -2084,6 +2185,42 @@ export class HTMLTreeBuilder {
 		}
 	}
 
+	private modeInTableText(token: HTMLToken): void {
+		if (token.kind === TOKEN_CHARS) {
+			const data = token.data.indexOf("\u0000") === -1
+				? token.data
+				: token.data.replace(/\u0000/g, "");
+			if (data.length > 0) {
+				this.pendingTableChars.push(data);
+			}
+			return;
+		}
+		const pending = this.pendingTableChars;
+		let allWs = true;
+		for (let i = 0; i < pending.length; i++) {
+			if (!isAllWhitespaceToken(pending[i])) {
+				allWs = false;
+				break;
+			}
+		}
+		if (!allWs) {
+			this.fosterParenting = true;
+			for (let i = 0; i < pending.length; i++) {
+				this.reconstructActiveFormattingElements();
+				this.insertText(pending[i]);
+			}
+			this.fosterParenting = false;
+			this.framesetOk = false;
+		} else {
+			for (let i = 0; i < pending.length; i++) {
+				this.insertText(pending[i]);
+			}
+		}
+		pending.length = 0;
+		this.mode = this.pendingTableReturnMode;
+		this.reprocess(token);
+	}
+
 	private modeInTable(token: HTMLToken): void {
 		const kind = token.kind;
 		if (kind === TOKEN_CHARS) {
@@ -2094,13 +2231,10 @@ export class HTMLTreeBuilder {
 					cur.localName === "tfoot" || cur.localName === "thead" ||
 					cur.localName === "tr")
 			) {
-				if (isAllWhitespaceToken(token.data)) {
-					this.insertText(token.data);
-					return;
-				}
-				this.fosterParenting = true;
-				this.modeInBody(token);
-				this.fosterParenting = false;
+				this.pendingTableChars.length = 0;
+				this.pendingTableReturnMode = this.mode;
+				this.mode = M_IN_TABLE_TEXT;
+				this.reprocess(token);
 				return;
 			}
 			this.modeInBody(token);
@@ -2207,7 +2341,7 @@ export class HTMLTreeBuilder {
 				}
 			}
 			if (name === "form") {
-				if (this.hasInScope("template") || this.formElement !== null) return;
+				if (this.hasOpenTemplateElement() || this.formElement !== null) return;
 				const el = this.insertElement(token, HTML_NAMESPACE);
 				this.formElement = el;
 				if (this.stack.length > 0) this.stack.pop();
@@ -2275,9 +2409,10 @@ export class HTMLTreeBuilder {
 
 	private modeInColumnGroup(token: HTMLToken): void {
 		const kind = token.kind;
-		if (kind === TOKEN_CHARS && isAllWhitespaceToken(token.data)) {
-			this.insertText(token.data);
-			return;
+		if (kind === TOKEN_CHARS) {
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) this.insertText(ws);
+			if (token.data.length === 0) return;
 		}
 		if (kind === TOKEN_COMMENT) {
 			this.insertComment(token.data);
@@ -2581,6 +2716,25 @@ export class HTMLTreeBuilder {
 				this.resetInsertionMode();
 				return;
 			}
+			if (name === "hr") {
+				let cur = this.currentNode();
+				if (
+					cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
+					cur.localName === "option"
+				) {
+					this.stack.pop();
+					cur = this.currentNode();
+				}
+				if (
+					cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
+					cur.localName === "optgroup"
+				) {
+					this.stack.pop();
+				}
+				this.insertElement(token, HTML_NAMESPACE);
+				if (this.stack.length > 0) this.stack.pop();
+				return;
+			}
 			if (name === "input" || name === "keygen" || name === "textarea") {
 				if (!this.hasInSelectScope("select")) return;
 				this.popToTag("select");
@@ -2632,6 +2786,25 @@ export class HTMLTreeBuilder {
 				if (!this.hasInSelectScope("select")) return;
 				this.popToTag("select");
 				this.resetInsertionMode();
+				return;
+			}
+			if (name === "hr") {
+				let cur = this.currentNode();
+				if (
+					cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
+					cur.localName === "option"
+				) {
+					this.stack.pop();
+					cur = this.currentNode();
+				}
+				if (
+					cur !== null && cur.namespaceURI === HTML_NAMESPACE &&
+					cur.localName === "optgroup"
+				) {
+					this.stack.pop();
+				}
+				this.insertElement(token, HTML_NAMESPACE);
+				if (this.stack.length > 0) this.stack.pop();
 				return;
 			}
 			if (name === "template") {
@@ -2736,6 +2909,7 @@ export class HTMLTreeBuilder {
 			}
 			this.generateImpliedEndTags();
 			this.popToTag("template");
+			this.clearFormattingToLastMarker();
 			if (this.templateModes.length > 0) this.templateModes.pop();
 			this.resetInsertionMode();
 			this.reprocess(token);
@@ -2744,9 +2918,13 @@ export class HTMLTreeBuilder {
 
 	private modeAfterBody(token: HTMLToken): void {
 		const kind = token.kind;
-		if (kind === TOKEN_CHARS && isAllWhitespaceToken(token.data)) {
-			this.modeInBody(token);
-			return;
+		if (kind === TOKEN_CHARS) {
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) {
+				this.reconstructActiveFormattingElements();
+				this.insertText(ws);
+			}
+			if (token.data.length === 0) return;
 		}
 		if (kind === TOKEN_COMMENT) {
 			const html = this.stack.length > 0 ? this.stack[0] : this.doc;
@@ -2871,6 +3049,14 @@ export class HTMLTreeBuilder {
 
 	private modeAfterAfterBody(token: HTMLToken): void {
 		const kind = token.kind;
+		if (kind === TOKEN_CHARS) {
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) {
+				this.reconstructActiveFormattingElements();
+				this.insertText(ws);
+			}
+			if (token.data.length === 0) return;
+		}
 		if (kind === TOKEN_COMMENT) {
 			this.insertCommentAt(this.doc, token.data);
 			return;
@@ -2881,7 +3067,6 @@ export class HTMLTreeBuilder {
 		}
 		if (
 			kind === TOKEN_DOCTYPE ||
-			(kind === TOKEN_CHARS && isAllWhitespaceToken(token.data)) ||
 			(kind === TOKEN_START_TAG && token.name === "html")
 		) {
 			this.modeInBody(token);
@@ -2897,6 +3082,14 @@ export class HTMLTreeBuilder {
 
 	private modeAfterAfterFrameset(token: HTMLToken): void {
 		const kind = token.kind;
+		if (kind === TOKEN_CHARS) {
+			const ws = this.consumeLeadingWhitespace(token);
+			if (ws.length > 0) {
+				this.reconstructActiveFormattingElements();
+				this.insertText(ws);
+			}
+			if (token.data.length === 0) return;
+		}
 		if (kind === TOKEN_COMMENT) {
 			this.insertCommentAt(this.doc, token.data);
 			return;
@@ -2907,7 +3100,6 @@ export class HTMLTreeBuilder {
 		}
 		if (
 			kind === TOKEN_DOCTYPE ||
-			(kind === TOKEN_CHARS && isAllWhitespaceToken(token.data)) ||
 			(kind === TOKEN_START_TAG && token.name === "html")
 		) {
 			this.modeInBody(token);
@@ -2973,8 +3165,9 @@ export class HTMLTreeBuilder {
 				(name === "font" && this.hasBreakoutAttr(token))
 			) {
 				const min = this.minStackDepth();
-				let targetIdx = min > 0 ? min - 1 : 0;
-				for (let i = this.stack.length - 1; i >= min - 1; i--) {
+				const low = min > 0 ? min - 1 : 0;
+				let targetIdx = low;
+				for (let i = this.stack.length - 1; i >= low; i--) {
 					const node = this.stack[i];
 					if (
 						node.namespaceURI === HTML_NAMESPACE ||

@@ -124,8 +124,9 @@ export function decodeHtmlEntity(
 	ampIndex: number,
 	inAttribute: boolean,
 	out: DecodedEntity,
+	sliceEnd: number = input.length,
 ): boolean {
-	const len = input.length;
+	const len = sliceEnd;
 	const pos = ampIndex + 1;
 	if (pos >= len) return false;
 
@@ -296,7 +297,7 @@ export function decodeHtmlEntities(
 	let out = "";
 	let cursor = start;
 	while (amp !== -1 && amp < end) {
-		if (decodeHtmlEntity(input, amp, inAttribute, ref) && ref.end <= end) {
+		if (decodeHtmlEntity(input, amp, inAttribute, ref, end) && ref.end <= end) {
 			out += input.slice(cursor, amp) + ref.value;
 			cursor = ref.end;
 			amp = input.indexOf("&", cursor);

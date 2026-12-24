@@ -53,7 +53,10 @@ export function validateAndExtract(
 	qualifiedName: string,
 	context: "element" | "attribute",
 ): [string | null, string | null, string] {
-	const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+	const ns =
+		namespace === null || namespace === "" || namespace === undefined
+			? null
+			: String(namespace);
 	const qName = String(qualifiedName);
 	let prefix: string | null = null;
 	let localName = qName;
@@ -388,6 +391,13 @@ export abstract class Node extends EventTarget {
 		if (otherNode === null) return false;
 		if (this === otherNode) return true;
 		if (this._nodeType !== otherNode._nodeType) return false;
+		if (
+			this._nodeType === NODE_DOCUMENT_FRAGMENT &&
+			(this as { mode?: unknown }).mode !==
+				(otherNode as { mode?: unknown }).mode
+		) {
+			return false;
+		}
 
 		const nt = this._nodeType;
 		if (nt === NODE_DOCUMENT_TYPE) {
@@ -620,7 +630,7 @@ export abstract class Node extends EventTarget {
 		}
 		if (nodeType === NODE_DOCUMENT_FRAGMENT) {
 			let elemCount = 0;
-			let c = node._first;
+			let c: Node | null = node._first;
 			while (c !== null) {
 				if (c._nodeType === NODE_TEXT || c._nodeType === NODE_CDATA_SECTION) {
 					throw new DOMException(
@@ -742,9 +752,9 @@ export abstract class Node extends EventTarget {
 
 		if (node._nodeType === NODE_DOCUMENT_FRAGMENT) {
 			if (node._first === null) return;
-			let c = node._first;
+			let c: Node | null = node._first;
 			while (c !== null) {
-				const next = c._next;
+				const next: Node | null = c._next;
 				node._removeChildFast(c);
 				if (targetDoc !== null && c._ownerDocument !== targetDoc) {
 					c._adoptInto(targetDoc);
@@ -812,7 +822,11 @@ export abstract class Node extends EventTarget {
 				oldParent._invalidateChildren();
 			}
 		}
-		if (targetDoc !== null && node._ownerDocument !== targetDoc) {
+		if (
+			node._nodeType !== NODE_DOCUMENT_FRAGMENT &&
+			targetDoc !== null &&
+			node._ownerDocument !== targetDoc
+		) {
 			node._adoptInto(targetDoc);
 		}
 		if (child._parent !== null) {
@@ -824,6 +838,10 @@ export abstract class Node extends EventTarget {
 			} else {
 				this._appendChildFast(node);
 			}
+			this._invalidateChildren();
+			return child;
+		}
+		if (node._nodeType === NODE_DOCUMENT_FRAGMENT && node._first === null) {
 			this._invalidateChildren();
 			return child;
 		}
@@ -850,6 +868,7 @@ export abstract class Node extends EventTarget {
 					merged += (run as unknown as Text)._data;
 					const afterRun = run._next;
 					this._removeChildFast(run);
+					dirty = true;
 					run = afterRun;
 				}
 				if (merged.length !== textNode._data.length) {
@@ -1021,7 +1040,7 @@ export abstract class Node extends EventTarget {
 	}
 
 	isDefaultNamespace(namespace: string | null): boolean {
-		if (namespace === "") namespace = null;
+		if (namespace === "" || namespace === undefined) namespace = null;
 		return this.lookupNamespaceURI(null) === namespace;
 	}
 

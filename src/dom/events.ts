@@ -51,6 +51,72 @@ interface ListenerEntry {
 	removed: boolean;
 }
 
+interface EventPathEntry {
+	invocationTarget: EventTarget;
+	shadowAdjustedTarget: EventTarget;
+	rootOfClosedTree: boolean;
+	slotInClosedTree: boolean;
+}
+
+function isClosedShadowRoot(target: EventTarget): boolean {
+	const n = target as { _nodeType?: number; mode?: string };
+	return n._nodeType === 11 && n.mode === "closed";
+}
+
+function isShadowRoot(target: EventTarget): boolean {
+	const n = target as { _nodeType?: number; mode?: string };
+	return n._nodeType === 11 && n.mode !== undefined;
+}
+
+function isShadowIncludingInclusiveAncestor(
+	ancestor: EventTarget,
+	node: EventTarget,
+): boolean {
+	let cur: unknown = node;
+	while (cur !== null && cur !== undefined) {
+		if (cur === ancestor) return true;
+		const n = cur as {
+			_parent?: unknown;
+			_nodeType?: number;
+			host?: unknown;
+		};
+		if (n._parent !== null && n._parent !== undefined) {
+			cur = n._parent;
+		} else if (n._nodeType === 11 && n.host !== undefined) {
+			cur = n.host;
+		} else {
+			return false;
+		}
+	}
+	return false;
+}
+
+function retargetEventTarget(a: EventTarget, b: EventTarget): EventTarget {
+	let cur: unknown = a;
+	while (cur !== null && cur !== undefined) {
+		const root = getShadowRootOrRoot(cur as EventTarget);
+		if (root === null) return a;
+		if (!isShadowRoot(root)) return cur as EventTarget;
+		if (isShadowIncludingInclusiveAncestor(root, b)) {
+			return cur as EventTarget;
+		}
+		cur = (root as { host?: unknown }).host ?? null;
+	}
+	return a;
+}
+
+function getShadowRootOrRoot(node: EventTarget): EventTarget | null {
+	let cur: unknown = node;
+	while (cur !== null && cur !== undefined) {
+		const n = cur as { _parent?: unknown };
+		if (n._parent === null || n._parent === undefined) {
+			return cur as EventTarget;
+		}
+		cur = n._parent;
+	}
+	return null;
+}
+
 function defaultPassiveValue(type: string, target: EventTarget): boolean {
 	if (
 		type !== "touchstart" &&
@@ -112,6 +178,8 @@ export class Event {
 	_dispatch: boolean = false;
 	/** @internal */
 	_path: EventTarget[] = [];
+	/** @internal */
+	_pathStructs: EventPathEntry[] = [];
 
 	constructor(type: string, eventInitDict?: EventInit) {
 		this.type = String(type);
@@ -143,10 +211,64 @@ export class Event {
 	}
 
 	composedPath(): EventTarget[] {
-		if (this._path.length === 0 || this.currentTarget === null) {
+		const path = this._pathStructs;
+		if (path.length === 0 || this.currentTarget === null) {
 			return [];
 		}
-		return this._path.slice();
+		const composed: EventTarget[] = [this.currentTarget];
+		let currentTargetIndex = -1;
+		let currentTargetHiddenSubtreeLevel = 0;
+		for (let i = 0; i < path.length; i++) {
+			const entry = path[i];
+			if (entry.rootOfClosedTree) {
+				currentTargetHiddenSubtreeLevel++;
+			}
+			if (entry.invocationTarget === this.currentTarget) {
+				currentTargetIndex = i;
+				break;
+			}
+			if (entry.slotInClosedTree) {
+				currentTargetHiddenSubtreeLevel--;
+			}
+		}
+		if (currentTargetIndex === -1) {
+			return this._path.slice();
+		}
+		let currentHiddenLevel = currentTargetHiddenSubtreeLevel;
+		let maxHiddenLevel = currentTargetHiddenSubtreeLevel;
+		for (let i = currentTargetIndex - 1; i >= 0; i--) {
+			const entry = path[i];
+			if (entry.rootOfClosedTree) {
+				currentHiddenLevel++;
+			}
+			if (currentHiddenLevel <= maxHiddenLevel) {
+				composed.unshift(entry.invocationTarget);
+			}
+			if (entry.slotInClosedTree) {
+				currentHiddenLevel--;
+				if (currentHiddenLevel < maxHiddenLevel) {
+					maxHiddenLevel = currentHiddenLevel;
+				}
+			}
+		}
+		currentHiddenLevel = currentTargetHiddenSubtreeLevel;
+		maxHiddenLevel = currentTargetHiddenSubtreeLevel;
+		for (let i = currentTargetIndex + 1; i < path.length; i++) {
+			const entry = path[i];
+			if (entry.slotInClosedTree) {
+				currentHiddenLevel++;
+			}
+			if (currentHiddenLevel <= maxHiddenLevel) {
+				composed.push(entry.invocationTarget);
+			}
+			if (entry.rootOfClosedTree) {
+				currentHiddenLevel--;
+				if (currentHiddenLevel < maxHiddenLevel) {
+					maxHiddenLevel = currentHiddenLevel;
+				}
+			}
+		}
+		return composed;
 	}
 
 	stopPropagation(): void {
@@ -313,10 +435,26 @@ export class EventTarget {
 		event._dispatch = true;
 
 		const path: EventTarget[] = [this];
+		const pathStructs: EventPathEntry[] = [
+			{
+				invocationTarget: this,
+				shadowAdjustedTarget: this,
+				rootOfClosedTree: isClosedShadowRoot(this),
+				slotInClosedTree: false,
+			},
+		];
 		event._path = path;
+		event._pathStructs = pathStructs;
 		let current: EventTarget | null = this._getEventParent(event);
 		while (current !== null) {
+			const adjusted = retargetEventTarget(this, current);
 			path.push(current);
+			pathStructs.push({
+				invocationTarget: current,
+				shadowAdjustedTarget: adjusted,
+				rootOfClosedTree: isClosedShadowRoot(current),
+				slotInClosedTree: false,
+			});
 			current = current._getEventParent(event);
 		}
 
@@ -326,8 +464,7 @@ export class EventTarget {
 
 		let clearTargets = false;
 		const top = path[path.length - 1];
-		const topNode = top as { _nodeType?: number; mode?: string };
-		if (topNode._nodeType === 11 && topNode.mode !== undefined) {
+		if (isShadowRoot(top)) {
 			clearTargets = true;
 		}
 
@@ -335,23 +472,24 @@ export class EventTarget {
 			// Capturing phase (from root down to parent of target)
 			for (let i = path.length - 1; i > 0; i--) {
 				if (event._stopPropagation) break;
+				event.target = pathStructs[i].shadowAdjustedTarget;
 				event.eventPhase = EVENT_CAPTURING_PHASE;
 				invokeListeners(path[i], event, true);
 			}
 
-			// At target phase (capture listeners first, then bubbling listeners)
+			// At target phase: registration order regardless of capture flag,
+			// stopping only on stopImmediatePropagation.
 			if (!event._stopPropagation) {
+				event.target = pathStructs[0].shadowAdjustedTarget;
 				event.eventPhase = EVENT_AT_TARGET;
-				invokeListeners(this, event, true);
-				if (!event._stopPropagation) {
-					invokeListeners(this, event, false);
-				}
+				invokeListeners(this, event, null);
 			}
 
 			// Bubbling phase (from parent of target up to root)
 			if (event.bubbles && !event._stopPropagation) {
 				for (let i = 1; i < path.length; i++) {
 					if (event._stopPropagation) break;
+					event.target = pathStructs[i].shadowAdjustedTarget;
 					event.eventPhase = EVENT_BUBBLING_PHASE;
 					invokeListeners(path[i], event, false);
 				}
@@ -360,6 +498,7 @@ export class EventTarget {
 			event.eventPhase = EVENT_NONE;
 			event.currentTarget = null;
 			event._path = [];
+			event._pathStructs = [];
 			event._dispatch = false;
 			event._stopPropagation = false;
 			event._stopImmediatePropagation = false;
@@ -384,7 +523,7 @@ function removeListenerEntry(
 function invokeListeners(
 	target: EventTarget,
 	event: Event,
-	capture: boolean,
+	capture: boolean | null,
 ): void {
 	const map = target._listeners;
 	if (map === null) return;
@@ -395,7 +534,7 @@ function invokeListeners(
 	event.currentTarget = target;
 	for (let i = 0; i < snapshot.length; i++) {
 		const entry = snapshot[i];
-		if (entry.removed || entry.capture !== capture) continue;
+		if (entry.removed || (capture !== null && entry.capture !== capture)) continue;
 		if (entry.once) {
 			removeListenerEntry(list, entry);
 		}

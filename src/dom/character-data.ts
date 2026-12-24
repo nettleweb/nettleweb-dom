@@ -151,12 +151,19 @@ export class Text extends CharacterData {
 
 	get wholeText(): string {
 		let start: Node = this;
-		while (start._prev !== null && start._prev._nodeType === NODE_TEXT) {
+		while (
+			start._prev !== null &&
+			(start._prev._nodeType === NODE_TEXT ||
+				start._prev._nodeType === NODE_CDATA_SECTION)
+		) {
 			start = start._prev;
 		}
 		let out = "";
 		let cur: Node | null = start;
-		while (cur !== null && cur._nodeType === NODE_TEXT) {
+		while (
+			cur !== null &&
+			(cur._nodeType === NODE_TEXT || cur._nodeType === NODE_CDATA_SECTION)
+		) {
 			out += (cur as Text)._data;
 			cur = cur._next;
 		}

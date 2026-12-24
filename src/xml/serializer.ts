@@ -17,7 +17,48 @@ import {
 	XML_NAMESPACE,
 } from "../dom/constants.ts";
 
+import { DOMException } from "../dom/exceptions.ts";
+import { isValidXmlName, isXmlChar } from "../internal/char.ts";
+
 type PrefixMap = Map<string | null, string[]>;
+
+function isValidNCName(name: string): boolean {
+	return name.indexOf(":") === -1 && isValidXmlName(name);
+}
+
+function assertXmlChars(s: string): void {
+	for (let i = 0; i < s.length; ) {
+		const cp = s.codePointAt(i)!;
+		if (!isXmlChar(cp)) {
+			throw new DOMException(
+				"Node contains an illegal XML character.",
+				"InvalidStateError",
+			);
+		}
+		i += cp > 0xffff ? 2 : 1;
+	}
+}
+
+function assertPubidChars(s: string): void {
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (
+			c === 0x20 ||
+			c === 0x0d ||
+			c === 0x0a ||
+			(c >= 0x41 && c <= 0x5a) ||
+			(c >= 0x61 && c <= 0x7a) ||
+			(c >= 0x30 && c <= 0x39) ||
+			"-'()+,./:=?;!*#@$_%".indexOf(s[i]) !== -1
+		) {
+			continue;
+		}
+		throw new DOMException(
+			"DocumentType publicId contains an invalid character.",
+			"InvalidStateError",
+		);
+	}
+}
 
 const HTML_VOID_ELEMENTS = new Set<string>([
 	"area",
@@ -33,7 +74,6 @@ const HTML_VOID_ELEMENTS = new Set<string>([
 	"input",
 	"keygen",
 	"link",
-	"menuitem",
 	"meta",
 	"param",
 	"source",
@@ -79,24 +119,46 @@ function escapeXmlAttr(s: string): string {
 	return last === 0 ? s : out + s.slice(last);
 }
 
-function serializeId(id: string): string {
+function serializeId(id: string, wellFormed: boolean): string {
+	if (wellFormed && id.indexOf('"') !== -1) {
+		throw new DOMException(
+			"DocumentType identifier contains '\"'.",
+			"InvalidStateError",
+		);
+	}
 	const q = id.indexOf('"') !== -1 ? "'" : '"';
 	return q + id + q;
 }
 
-function serializeDoctype(node: Node): string {
+function serializeDoctype(node: Node, wellFormed: boolean): string {
 	const dt = node as unknown as {
 		name: string;
 		publicId: string;
 		systemId: string;
 	};
+	if (wellFormed) {
+		if (!isValidXmlName(dt.name)) {
+			throw new DOMException(
+				"DocumentType name is not a valid XML Name.",
+				"InvalidStateError",
+			);
+		}
+		if (dt.publicId !== "") assertPubidChars(dt.publicId);
+		if (dt.systemId !== "") assertXmlChars(dt.systemId);
+		if (dt.systemId.indexOf('"') !== -1 && dt.systemId.indexOf("'") !== -1) {
+			throw new DOMException(
+				"DocumentType systemId contains both quote characters.",
+				"InvalidStateError",
+			);
+		}
+	}
 	let out = "<!DOCTYPE " + dt.name;
 	if (dt.publicId !== "") {
-		out += " PUBLIC " + serializeId(dt.publicId);
+		out += " PUBLIC " + serializeId(dt.publicId, wellFormed);
 	}
 	if (dt.systemId !== "") {
 		if (dt.publicId === "") out += " SYSTEM";
-		out += " " + serializeId(dt.systemId);
+		out += " " + serializeId(dt.systemId, wellFormed);
 	}
 	return out + ">";
 }
@@ -110,6 +172,14 @@ function clonePrefixMap(map: PrefixMap): PrefixMap {
 }
 
 function addPrefixToMap(map: PrefixMap, ns: string | null, prefix: string): void {
+	// Remove any existing binding for this prefix so shadowed bindings stay accurate.
+	for (const [k, existing] of map) {
+		const idx = existing.indexOf(prefix);
+		if (idx !== -1) {
+			existing.splice(idx, 1);
+			if (existing.length === 0) map.delete(k);
+		}
+	}
 	const list = map.get(ns);
 	if (list === undefined) {
 		map.set(ns, [prefix]);
@@ -175,6 +245,7 @@ function serializeElement(
 	out: string[],
 	stack: Task[],
 	prefixIndex: { value: number },
+	wellFormed: boolean,
 ): void {
 	const inheritedNs = scope.namespace;
 	// Clone the namespace prefix map for this element.
@@ -182,6 +253,23 @@ function serializeElement(
 	const attrs = el._attrs;
 	const localPrefixes = new Map<string, string>();
 	let localDefaultNs: string | null = null;
+	const ns = el.namespaceURI;
+	const localName = el.localName;
+
+	if (wellFormed) {
+		if (!isValidNCName(localName)) {
+			throw new DOMException(
+				`Element localName '${localName}' is not a valid XML NCName.`,
+				"InvalidStateError",
+			);
+		}
+		if (el.prefix === "xmlns") {
+			throw new DOMException(
+				"Element prefix cannot be 'xmlns'.",
+				"InvalidStateError",
+			);
+		}
+	}
 
 	// Recording the namespace information from the element's attributes.
 	for (let i = 0; i < attrs.length; i++) {
@@ -194,17 +282,23 @@ function serializeElement(
 		const prefixDef = a.localName;
 		const nsDef = a._value;
 		if (nsDef === XML_NAMESPACE) continue;
-		const nsKey: string | null = nsDef === "" ? null : nsDef;
-		if (prefixInMap(map, nsKey, prefixDef)) continue;
-		addPrefixToMap(map, nsKey, prefixDef);
+		if (nsDef === "") {
+			if (wellFormed) {
+				throw new DOMException(
+					`Cannot undeclare prefixed namespace 'xmlns:${prefixDef}'.`,
+					"InvalidStateError",
+				);
+			}
+			continue;
+		}
+		if (prefixInMap(map, nsDef, prefixDef)) continue;
+		addPrefixToMap(map, nsDef, prefixDef);
 		localPrefixes.set(prefixDef, nsDef);
 	}
 
 	let qualifiedName = "";
 	let ignoreNsDef = false;
 	let outNs: string | null = inheritedNs;
-	const ns = el.namespaceURI;
-	const localName = el.localName;
 
 	if (inheritedNs === ns) {
 		if (localDefaultNs !== null && !(localDefaultNs === "" && ns === null)) {
@@ -232,6 +326,10 @@ function serializeElement(
 				} while (localPrefixes.has(p) || prefixInMap(map, null, p) || mapHasPrefix(map, p));
 			}
 			addPrefixToMap(map, ns, p);
+			localPrefixes.set(p, ns ?? "");
+			if (localDefaultNs !== null && localDefaultNs !== XML_NAMESPACE) {
+				outNs = localDefaultNs === "" ? null : localDefaultNs;
+			}
 			qualifiedName = p + ":" + localName;
 			out.push("<", qualifiedName);
 			out.push(' xmlns:', p, '="', escapeXmlAttr(ns ?? ""), '"');
@@ -247,6 +345,7 @@ function serializeElement(
 				out,
 				stack,
 				prefixIndex,
+				wellFormed,
 			);
 			return;
 		} else if (
@@ -273,6 +372,7 @@ function serializeElement(
 				out,
 				stack,
 				prefixIndex,
+				wellFormed,
 			);
 			return;
 		} else {
@@ -293,6 +393,7 @@ function serializeElement(
 		out,
 		stack,
 		prefixIndex,
+		wellFormed,
 	);
 }
 
@@ -314,11 +415,30 @@ function serializeElementRest(
 	out: string[],
 	stack: Task[],
 	prefixIndex: { value: number },
+	wellFormed: boolean,
 ): void {
 	const attrs = el._attrs;
+	const seenAttrs = wellFormed ? new Set<string>() : null;
 	for (let i = 0; i < attrs.length; i++) {
 		const a = attrs[i];
 		const attrNs = a.namespaceURI;
+		if (wellFormed) {
+			if (!isValidNCName(a.localName)) {
+				throw new DOMException(
+					`Attribute localName '${a.localName}' is not a valid XML NCName.`,
+					"InvalidStateError",
+				);
+			}
+			assertXmlChars(a._value);
+			const key = (attrNs ?? "") + "\u0000" + a.localName;
+			if (seenAttrs!.has(key)) {
+				throw new DOMException(
+					`Duplicate attribute '${a.localName}'.`,
+					"InvalidStateError",
+				);
+			}
+			seenAttrs!.add(key);
+		}
 		let candidatePrefix: string | null = null;
 		if (attrNs !== null) {
 			const prefix = a.prefix;
@@ -327,6 +447,7 @@ function serializeElementRest(
 				if (a._value === XML_NAMESPACE) continue;
 				if (prefix === null && ignoreNsDef) continue;
 				if (prefix !== null) {
+					if (a._value === "") continue;
 					const localHas = localPrefixes.has(a.localName);
 					const localVal = localPrefixes.get(a.localName);
 					const dup =
@@ -392,13 +513,28 @@ function serializeElementRest(
 	}
 }
 
-export function serializeXML(root: Node, _wellFormed: boolean = true): string {
+export function serializeXML(root: Node, wellFormed: boolean = true): string {
 	const out: string[] = [];
 	const initialMap: PrefixMap = new Map();
 	initialMap.set(XML_NAMESPACE, ["xml"]);
 	const initialScope: SerializeScope = { namespace: null, map: initialMap };
 	const prefixIndex = { value: 1 };
 	const stack: Task[] = [];
+
+	if (wellFormed && root._nodeType === NODE_DOCUMENT) {
+		let elemCount = 0;
+		let c = root._first;
+		while (c !== null) {
+			if (c._nodeType === NODE_ELEMENT) elemCount++;
+			c = c._next;
+		}
+		if (elemCount !== 1) {
+			throw new DOMException(
+				"Document must have exactly one root element to be well-formed XML.",
+				"InvalidStateError",
+			);
+		}
+	}
 
 	// XML declaration is emitted only when serializing a Document parsed with one.
 	if (root._nodeType === NODE_DOCUMENT) {
@@ -447,19 +583,56 @@ export function serializeXML(root: Node, _wellFormed: boolean = true): string {
 				out,
 				stack,
 				prefixIndex,
+				wellFormed,
 			);
 		} else if (nt === NODE_TEXT) {
-			out.push(escapeXmlText((node as unknown as { _data: string })._data));
+			const data = (node as unknown as { _data: string })._data;
+			if (wellFormed) assertXmlChars(data);
+			out.push(escapeXmlText(data));
 		} else if (nt === NODE_CDATA_SECTION) {
 			const data = (node as unknown as { _data: string })._data;
+			if (wellFormed) {
+				assertXmlChars(data);
+				if (data.indexOf("]]>") !== -1) {
+					throw new DOMException(
+						"CDATA section contains ']]>'.",
+						"InvalidStateError",
+					);
+				}
+			}
 			out.push("<![CDATA[", data, "]]>");
 		} else if (nt === NODE_COMMENT) {
-			out.push("<!--", (node as unknown as { _data: string })._data, "-->");
+			const data = (node as unknown as { _data: string })._data;
+			if (wellFormed) {
+				assertXmlChars(data);
+				if (data.indexOf("--") !== -1 || data.endsWith("-")) {
+					throw new DOMException(
+						"Comment data is not well-formed XML.",
+						"InvalidStateError",
+					);
+				}
+			}
+			out.push("<!--", data, "-->");
 		} else if (nt === NODE_PROCESSING_INSTRUCTION) {
 			const pi = node as unknown as { target: string; _data: string };
+			if (wellFormed) {
+				if (!isValidNCName(pi.target) || pi.target.toLowerCase() === "xml") {
+					throw new DOMException(
+						"Processing instruction target is not well-formed XML.",
+						"InvalidStateError",
+					);
+				}
+				assertXmlChars(pi._data);
+				if (pi._data.indexOf("?>") !== -1) {
+					throw new DOMException(
+						"Processing instruction data contains '?>'.",
+						"InvalidStateError",
+					);
+				}
+			}
 			out.push("<?", pi.target, " ", pi._data, "?>");
 		} else if (nt === NODE_DOCUMENT_TYPE) {
-			out.push(serializeDoctype(node));
+			out.push(serializeDoctype(node, wellFormed));
 		} else if (nt === NODE_ATTRIBUTE) {
 			// Per XML serialization algorithm, Attr nodes serialize to empty string.
 		} else if (nt === NODE_DOCUMENT || nt === NODE_DOCUMENT_FRAGMENT) {

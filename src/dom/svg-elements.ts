@@ -64,6 +64,7 @@ export class SVGElement extends Element {
 		let cur = this._parent;
 		while (cur !== null && cur._nodeType === 1) {
 			if (cur instanceof SVGSVGElement) return cur;
+			if ((cur as Element).namespaceURI !== SVG_NAMESPACE) return null;
 			cur = cur._parent;
 		}
 		return null;

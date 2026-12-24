@@ -23,6 +23,8 @@ import {
 	hexValue,
 	isValidQName,
 	isXmlChar,
+	isXmlNameChar,
+	isXmlNameStartChar,
 } from "../internal/char.ts";
 
 interface NsScope {
@@ -125,20 +127,29 @@ class XMLParser {
 		return moved;
 	}
 
-	private readName(): string {
+	private readName(ncNameOnly: boolean = false): string {
 		const s = this.input;
 		const len = this.len;
 		const start = this.pos;
 		let p = start;
+		if (p < len) {
+			const first = s.codePointAt(p)!;
+			if (!isXmlNameStartChar(first) || (ncNameOnly && first === 58)) {
+				this.error("Expected XML name");
+			}
+			p += first > 0xffff ? 2 : 1;
+		}
 		while (p < len) {
 			const cp = s.codePointAt(p)!;
-			if (cp === 32 || cp === 9 || cp === 10 || cp === 13 || cp === 47 || cp === 62 || cp === 61 || cp === 63) break;
-			if (cp === 60 || cp === 38 || cp === 34 || cp === 39) break;
+			if (ncNameOnly && cp === 58) break;
+			if (!isXmlNameChar(cp)) break;
 			p += cp > 0xffff ? 2 : 1;
 		}
 		if (p === start) this.error("Expected XML name");
 		const name = s.slice(start, p);
-		if (!isValidQName(name)) this.error(`Invalid XML qualified name '${name}'`);
+		if (!ncNameOnly && !isValidQName(name)) {
+			this.error(`Invalid XML qualified name '${name}'`);
+		}
 		this.pos = p;
 		return name;
 	}
@@ -183,10 +194,10 @@ class XMLParser {
 	 * at the point of use.
 	 */
 	private processEntityValue(raw: string): string {
-		// Parameter entity references truncate the replacement value in the
-		// non-expanding internal subset mode used by browsers.
-		const pct = raw.indexOf("%");
-		const src = pct === -1 ? raw : raw.slice(0, pct);
+		if (raw.indexOf("%") !== -1) {
+			this.error("'%' is not allowed in internal subset entity value");
+		}
+		const src = raw;
 		if (src.indexOf("&") === -1) return src;
 		let out = "";
 		let cursor = 0;
@@ -343,16 +354,16 @@ class XMLParser {
 
 	private parseProcessingInstruction(): ProcessingInstruction | null {
 		this.pos += 2;
-		const target = this.readName();
+		const target = this.readName(true);
 		if (target.toLowerCase() === "xml") {
 			if (this.allowXmlDeclaration && this.pos === 5 && this.input.slice(0, 5) === "<?xml") {
 				const end = this.input.indexOf("?>", this.pos);
 				if (end === -1) this.error("Unterminated XML declaration");
 				const decl = this.input.slice(this.pos, end);
-				const m = /^\s+version\s*=\s*(?:"(1\.[0-9]*)"|'(1\.[0-9]*)')(?:\s+encoding\s*=\s*(?:"([A-Za-z][A-Za-z0-9._-]*)"|'([A-Za-z][A-Za-z0-9._-]*)'))?(?:\s+standalone\s*=\s*(?:"(yes|no)"|'(yes|no)'))?\s*$/.exec(decl);
+				const m = /^[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"(1\.[0-9]+)"|'(1\.[0-9]+)')(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:"([A-Za-z][A-Za-z0-9._-]*)"|'([A-Za-z][A-Za-z0-9._-]*)'))?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:"(yes|no)"|'(yes|no)'))?[ \t\r\n]*$/.exec(decl);
 				if (m === null) this.error("Malformed XML declaration");
 				this.doc._xmlDeclaration = {
-					version: "1.0",
+					version: m[1] ?? m[2],
 					encoding: m[3] ?? m[4] ?? null,
 					standalone: (m[5] ?? m[6] ?? null) as "yes" | "no" | null,
 				};
@@ -362,6 +373,9 @@ class XMLParser {
 			this.error("XML declaration is only allowed at the start of the document");
 		}
 		const hasWs = this.skipWs();
+		if (!hasWs && !this.input.startsWith("?>", this.pos)) {
+			this.error("Expected whitespace or '?>' after processing instruction target");
+		}
 		const end = this.input.indexOf("?>", this.pos);
 		if (end === -1) this.error("Unterminated processing instruction");
 		const data = this.input.slice(this.pos, end);
@@ -382,16 +396,19 @@ class XMLParser {
 			this.pos += 6;
 			if (!this.skipWs()) this.error("Expected whitespace after SYSTEM");
 			systemId = this.readQuotedRaw();
+			this.validateXmlChars(systemId);
 			this.externalSubset = true;
 		} else if (this.input.startsWith("PUBLIC", this.pos)) {
 			this.pos += 6;
 			if (!this.skipWs()) this.error("Expected whitespace after PUBLIC");
 			publicId = this.readQuotedRaw();
+			if (!isValidPubid(publicId)) this.error("Invalid character in public identifier");
 			if (!this.skipWs()) this.error("Expected whitespace after public identifier");
 			if (this.pos >= this.len || (this.input.charCodeAt(this.pos) !== 34 && this.input.charCodeAt(this.pos) !== 39)) {
 				this.error("Expected system identifier after public identifier");
 			}
 			systemId = this.readQuotedRaw();
+			this.validateXmlChars(systemId);
 			this.externalSubset = true;
 		}
 		this.dtdNodes = null;
@@ -432,7 +449,7 @@ class XMLParser {
 				// Parameter entity reference in internal subset. Since the subset
 				// is not fully expanded, unresolved entity references are ignored.
 				this.pos++;
-				this.readName();
+				this.readName(true);
 				if (this.pos >= len || s.charCodeAt(this.pos) !== 59) {
 					this.error("Expected ';' after parameter entity reference");
 				}
@@ -442,17 +459,11 @@ class XMLParser {
 			}
 			if (cc === 60) {
 				if (s.startsWith("<!--", this.pos)) {
-					const c = this.parseComment();
-					if (this.dtdNodes === null) this.dtdNodes = [];
-					this.dtdNodes.push(c);
+					this.parseComment();
 					continue;
 				}
 				if (s.startsWith("<?", this.pos)) {
-					const pi = this.parseProcessingInstruction();
-					if (pi !== null) {
-						if (this.dtdNodes === null) this.dtdNodes = [];
-						this.dtdNodes.push(pi);
-					}
+					this.parseProcessingInstruction();
 					continue;
 				}
 				if (s.startsWith("<!ENTITY", this.pos) && (this.pos + 8 >= len || isXmlSpaceCode(s.charCodeAt(this.pos + 8)))) {
@@ -567,6 +578,7 @@ class XMLParser {
 			this.error("Expected quoted attribute default value in ATTLIST");
 		}
 		const raw = this.readQuotedRaw();
+		if (raw.indexOf("<") !== -1) this.error("'<' is not allowed in attribute values");
 		this.validateXmlChars(raw);
 		// XML attribute-value normalization: literal whitespace becomes spaces.
 		let normalized = raw;
@@ -593,9 +605,9 @@ class XMLParser {
 		if (this.pos < this.len && this.input.charCodeAt(this.pos) === 37) {
 			isParam = true;
 			this.pos++;
-			this.skipWs();
+			if (!this.skipWs()) this.error("Expected whitespace after '%' in ENTITY declaration");
 		}
-		const name = this.readName();
+		const name = this.readName(true);
 		const hadWs = this.skipWs();
 		const s = this.input;
 		let value: string | null = null;
@@ -608,30 +620,41 @@ class XMLParser {
 				const rawValue = this.readQuotedRaw();
 				this.validateXmlChars(rawValue);
 				value = this.processEntityValue(rawValue);
-				if (value.indexOf("\r") !== -1) value = value.replace(/\r/g, "\n");
 				rawLt = value.indexOf("<") !== -1;
 				this.skipWs();
 			} else if (s.startsWith("SYSTEM", this.pos) || s.startsWith("PUBLIC", this.pos)) {
+				if (!hadWs) this.error("Expected whitespace before external entity keyword");
 				external = true;
+			} else {
+				this.error("Expected entity value, SYSTEM, or PUBLIC in ENTITY declaration");
 			}
+		} else {
+			this.error("Unterminated ENTITY declaration");
 		}
-		// Skip any remaining declaration content to the closing '>'.
-		let quote = 0;
-		const len = this.len;
-		while (this.pos < len) {
-			const c = s.charCodeAt(this.pos);
-			if (quote !== 0) {
-				if (c === quote) quote = 0;
-			} else if (c === 34 || c === 39) {
-				quote = c;
-			} else if (c === 62) {
-				this.pos++;
-				break;
+		if (!external) {
+			if (this.pos >= this.len || s.charCodeAt(this.pos) !== 62) {
+				this.error("Expected '>' closing ENTITY declaration");
 			}
 			this.pos++;
-		}
-		if (this.pos >= len && s.charCodeAt(len - 1) !== 62) {
-			this.error("Unterminated ENTITY declaration");
+		} else {
+			// Skip any remaining external entity declaration content to the closing '>'.
+			let quote = 0;
+			const len = this.len;
+			while (this.pos < len) {
+				const c = s.charCodeAt(this.pos);
+				if (quote !== 0) {
+					if (c === quote) quote = 0;
+				} else if (c === 34 || c === 39) {
+					quote = c;
+				} else if (c === 62) {
+					this.pos++;
+					break;
+				}
+				this.pos++;
+			}
+			if (this.pos >= len && s.charCodeAt(len - 1) !== 62) {
+				this.error("Unterminated ENTITY declaration");
+			}
 		}
 		if (isParam) {
 			// Parameter entity declarations are retained only as DTD metadata.
@@ -803,10 +826,6 @@ class XMLParser {
 			} else if (a.name.startsWith("xmlns:")) {
 				aprefix = "xmlns";
 				alocal = a.name.slice(6);
-				if (aprefix === "xmlns" && alocal === "xml" && a.value === XML_NAMESPACE) {
-					// The implicit xml prefix binding is not exposed as an attribute.
-					continue;
-				}
 				ans = XMLNS_NAMESPACE;
 			} else {
 				const colon = a.name.indexOf(":");
@@ -887,7 +906,7 @@ class XMLParser {
 			return;
 		}
 		const predefined = this.decodeNumberOrPredefined(body);
-		if (predefined !== null) {
+		if (predefined !== null && !this.entities.has(body)) {
 			this.appendText(parent, predefined);
 			return;
 		}
@@ -969,8 +988,6 @@ class XMLParser {
 				if (!tag.selfClosing) {
 					stack.push({ el: created.el, qname: tag.qname, scope: created.scope, parentScope: currentScope });
 					current = created.el;
-					currentScope = created.scope;
-				} else {
 					currentScope = created.scope;
 				}
 			}
@@ -1058,8 +1075,6 @@ class XMLParser {
 					stack.push({ el: created.el, qname: tag.qname, scope: created.scope, parentScope: currentScope });
 					current = created.el;
 					currentScope = created.scope;
-				} else {
-					currentScope = created.scope;
 				}
 				continue;
 			}
@@ -1082,12 +1097,7 @@ class XMLParser {
 				doctypeSeen = true;
 				const dt = this.parseDoctype();
 				this.appendNode(doc, dt);
-				if (this.dtdNodes !== null) {
-					for (let i = 0; i < this.dtdNodes.length; i++) {
-						this.appendNode(doc, this.dtdNodes[i]);
-					}
-					this.dtdNodes = null;
-				}
+				this.dtdNodes = null;
 				continue;
 			}
 			const c = s.charCodeAt(this.pos);
@@ -1141,6 +1151,7 @@ class XMLParser {
 				const end = s.indexOf("]]>", this.pos + 9);
 				if (end === -1) this.error("Unterminated CDATA section");
 				const data = s.slice(this.pos + 9, end);
+				this.validateXmlChars(data);
 				this.pos = end + 3;
 				this.appendNode(current, new CDATASection(data, this.doc));
 				continue;
@@ -1166,8 +1177,6 @@ class XMLParser {
 				stack.push({ el: created.el, qname: tag.qname, scope: created.scope, parentScope: currentScope });
 				current = created.el;
 				currentScope = created.scope;
-			} else {
-				currentScope = created.scope;
 			}
 		}
 		if (stack.length > 0) this.error(`Unclosed element '${stack[stack.length - 1].qname}'`);
@@ -1192,7 +1201,7 @@ class XMLParser {
 				const a = el._attrs[j];
 				if (a.namespaceURI === XMLNS_NAMESPACE) {
 					if (a.prefix === "xmlns" && a.localName !== "xmlns") {
-						if (a.localName !== "xmlns" && a.localName !== "xml") {
+						if (a.localName !== "xml" && a._value !== "") {
 							if (decls === null) decls = new Map();
 							decls.set(a.localName, a._value);
 							changed = true;
@@ -1203,26 +1212,43 @@ class XMLParser {
 					}
 				}
 			}
-			if (el.namespaceURI !== null) {
-				if (el.prefix !== null) {
-					const lookup = lookupPrefix(scope, el.prefix);
-					if (lookup === null) {
+			if (el.prefix !== null) {
+				if (el.namespaceURI !== null) {
+					const localVal = decls !== null ? decls.get(el.prefix) : undefined;
+					const lookup = localVal !== undefined ? localVal : lookupPrefix(scope, el.prefix);
+					if (lookup !== el.namespaceURI) {
 						if (decls === null) decls = new Map();
 						decls.set(el.prefix, el.namespaceURI);
 						changed = true;
 					}
-				} else if (el.prefix === null && !changed) {
-					const declaredDefault = scope.defaultNs;
-					if (declaredDefault === null) {
-						defaultNs = el.namespaceURI;
-						changed = true;
-					}
 				}
+			} else if (defaultNs !== el.namespaceURI) {
+				defaultNs = el.namespaceURI;
+				changed = true;
 			}
 			if (changed) scope = { parent: scope, defaultNs, decls };
 		}
 		return scope;
 	}
+}
+
+function isValidPubid(s: string): boolean {
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (
+			c === 0x20 ||
+			c === 0x0d ||
+			c === 0x0a ||
+			(c >= 0x41 && c <= 0x5a) ||
+			(c >= 0x61 && c <= 0x7a) ||
+			(c >= 0x30 && c <= 0x39) ||
+			"-'()+,./:=?;!*#@$_%".indexOf(s[i]) !== -1
+		) {
+			continue;
+		}
+		return false;
+	}
+	return true;
 }
 
 function parseXmlInput(input: string): string {

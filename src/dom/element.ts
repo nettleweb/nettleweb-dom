@@ -130,6 +130,16 @@ export class Element extends Node {
 		return this._tagName;
 	}
 
+	/** @internal */
+	override _adoptInto(doc: Document): void {
+		super._adoptInto(doc);
+		if (this.namespaceURI === HTML_NAMESPACE) {
+			const qName =
+				this.prefix !== null ? this.prefix + ":" + this.localName : this.localName;
+			this._tagName = doc._isHTML ? asciiUpper(qName) : qName;
+		}
+	}
+
 	get id(): string {
 		return this._id;
 	}
@@ -446,7 +456,10 @@ export class Element extends Node {
 	}
 
 	getAttributeNodeNS(namespace: string | null, localName: string): Attr | null {
-		const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+		const ns =
+		namespace === null || namespace === "" || namespace === undefined
+			? null
+			: String(namespace);
 		const ln = String(localName);
 		const attrs = this._attrs;
 		for (let i = 0; i < attrs.length; i++) {
@@ -522,7 +535,10 @@ export class Element extends Node {
 	}
 
 	removeAttributeNS(namespace: string | null, localName: string): void {
-		const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+		const ns =
+		namespace === null || namespace === "" || namespace === undefined
+			? null
+			: String(namespace);
 		const ln = String(localName);
 		const attrs = this._attrs;
 		for (let i = 0; i < attrs.length; i++) {
@@ -680,7 +696,7 @@ export class Element extends Node {
 			let out = "";
 			let c = this._first;
 			while (c !== null) {
-				out += hooks.serializeXML(c, false);
+				out += hooks.serializeXML(c, true);
 				c = c._next;
 			}
 			return out;
@@ -731,7 +747,7 @@ export class Element extends Node {
 			if (hooks.serializeXML === null) {
 				throw new Error("XML serializer is not initialized.");
 			}
-			return hooks.serializeXML(this, false);
+			return hooks.serializeXML(this, true);
 		}
 		if (hooks.serializeHTML === null) {
 			throw new Error("HTML serializer is not initialized.");
@@ -749,12 +765,25 @@ export class Element extends Node {
 			);
 		}
 		const str = String(value);
-		const context =
-			parent._nodeType === NODE_ELEMENT ? (parent as unknown as Element) : this;
-		const frag =
-			this._ownerDocument !== null && !this._ownerDocument._isHTML
-				? hooks.parseXMLFragment!(str, context)
-				: hooks.parseHTMLFragment!(str, context);
+		const isXML = this._ownerDocument !== null && !this._ownerDocument._isHTML;
+		let context: Element = this;
+		if (parent._nodeType === NODE_ELEMENT) {
+			context = parent as unknown as Element;
+		} else if (!isXML && parent._nodeType === 11 /* NODE_DOCUMENT_FRAGMENT */ && this._ownerDocument !== null) {
+			context = this._ownerDocument.createElement("body");
+		}
+		let frag: Node;
+		if (isXML) {
+			if (hooks.parseXMLFragment === null) {
+				throw new Error("XML parser is not initialized.");
+			}
+			frag = hooks.parseXMLFragment(str, context);
+		} else {
+			if (hooks.parseHTMLFragment === null) {
+				throw new Error("HTML parser is not initialized.");
+			}
+			frag = hooks.parseHTMLFragment(str, context);
+		}
 		parent.replaceChild(frag, this);
 	}
 
@@ -804,6 +833,18 @@ export class Element extends Node {
 
 	insertAdjacentHTML(position: InsertPosition, text: string): void {
 		const pos = asciiLower(position);
+		if (
+			pos !== "beforebegin" &&
+			pos !== "afterbegin" &&
+			pos !== "beforeend" &&
+			pos !== "afterend"
+		) {
+			throw new DOMException(
+				`Invalid position '${position}'.`,
+				"SyntaxError",
+			);
+		}
+		const isXML = this._ownerDocument !== null && !this._ownerDocument._isHTML;
 		let context: Element = this;
 		if (pos === "beforebegin" || pos === "afterend") {
 			const parent = this._parent;
@@ -815,12 +856,26 @@ export class Element extends Node {
 			}
 			if (parent._nodeType === NODE_ELEMENT) {
 				context = parent as unknown as Element;
+			} else if (
+				!isXML &&
+				parent._nodeType === 11 /* NODE_DOCUMENT_FRAGMENT */ &&
+				this._ownerDocument !== null
+			) {
+				context = this._ownerDocument.createElement("body");
 			}
 		}
-		const frag =
-			this._ownerDocument !== null && !this._ownerDocument._isHTML
-				? hooks.parseXMLFragment!(String(text), context)
-				: hooks.parseHTMLFragment!(String(text), context);
+		let frag: Node;
+		if (isXML) {
+			if (hooks.parseXMLFragment === null) {
+				throw new Error("XML parser is not initialized.");
+			}
+			frag = hooks.parseXMLFragment(String(text), context);
+		} else {
+			if (hooks.parseHTMLFragment === null) {
+				throw new Error("HTML parser is not initialized.");
+			}
+			frag = hooks.parseHTMLFragment(String(text), context);
+		}
 
 		if (pos === "beforebegin") {
 			this._parent!.insertBefore(frag, this);
@@ -828,13 +883,8 @@ export class Element extends Node {
 			this.insertBefore(frag, this._first);
 		} else if (pos === "beforeend") {
 			this.appendChild(frag);
-		} else if (pos === "afterend") {
-			this._parent!.insertBefore(frag, this._next);
 		} else {
-			throw new DOMException(
-				`Invalid position '${position}'.`,
-				"SyntaxError",
-			);
+			this._parent!.insertBefore(frag, this._next);
 		}
 	}
 
@@ -1027,10 +1077,6 @@ export function createElementsByTagNameCollection(
 	const qName = String(qualifiedName);
 	const isAll = qName === "*";
 	const lower = asciiLower(qName);
-	const ownerDoc =
-		root._nodeType === NODE_DOCUMENT
-			? (root as unknown as Document)
-			: root._ownerDocument;
 
 	let cache: Element[] | null = null;
 	let cacheVersion = -1;
@@ -1044,7 +1090,7 @@ export function createElementsByTagNameCollection(
 		if (cache !== null && version !== -1 && cacheVersion === version) {
 			return cache;
 		}
-		const isHTMLDoc = ownerDoc === null || ownerDoc._isHTML;
+		const isHTMLDoc = doc !== null && doc._isHTML;
 		const out: Element[] = [];
 		let cur: Node | null = root._first;
 		while (cur !== null) {
@@ -1087,7 +1133,10 @@ export function createElementsByTagNameNSCollection(
 	namespace: string | null,
 	localName: string,
 ): HTMLCollection<Element> {
-	const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+	const ns =
+		namespace === null || namespace === "" || namespace === undefined
+			? null
+			: String(namespace);
 	const ln = String(localName);
 	const allNS = ns === "*";
 	const allLocal = ln === "*";

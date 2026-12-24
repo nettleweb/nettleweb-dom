@@ -108,7 +108,12 @@ export function asciiLower(s: string): string {
 	for (let i = 0; i < len; i++) {
 		const cc = s.charCodeAt(i);
 		if (cc >= CC_A && cc <= CC_Z) {
-			return s.toLowerCase();
+			let out = s.slice(0, i) + String.fromCharCode(cc + 32);
+			for (let j = i + 1; j < len; j++) {
+				const c = s.charCodeAt(j);
+				out += c >= CC_A && c <= CC_Z ? String.fromCharCode(c + 32) : s[j];
+			}
+			return out;
 		}
 	}
 	return s;
@@ -122,7 +127,12 @@ export function asciiUpper(s: string): string {
 	for (let i = 0; i < len; i++) {
 		const cc = s.charCodeAt(i);
 		if (cc >= CC_a && cc <= CC_z) {
-			return s.toUpperCase();
+			let out = s.slice(0, i) + String.fromCharCode(cc - 32);
+			for (let j = i + 1; j < len; j++) {
+				const c = s.charCodeAt(j);
+				out += c >= CC_a && c <= CC_z ? String.fromCharCode(c - 32) : s[j];
+			}
+			return out;
 		}
 	}
 	return s;

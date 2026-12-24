@@ -293,7 +293,7 @@ export class Document extends Node {
 
 	set body(value: Element | null) {
 		if (
-			value !== null &&
+			value === null ||
 			!(
 				value.namespaceURI === HTML_NAMESPACE &&
 				(value.localName === "body" || value.localName === "frameset")
@@ -306,7 +306,7 @@ export class Document extends Node {
 		}
 		const oldBody = this.body;
 		if (oldBody === value) return;
-		if (oldBody !== null && value !== null) {
+		if (oldBody !== null) {
 			oldBody._parent!.replaceChild(value, oldBody);
 			return;
 		}
@@ -316,9 +316,7 @@ export class Document extends Node {
 				"HierarchyRequestError",
 			);
 		}
-		if (value !== null) {
-			this.documentElement.appendChild(value);
-		}
+		this.documentElement.appendChild(value);
 	}
 
 	get title(): string {
@@ -712,6 +710,11 @@ export class Document extends Node {
 		}
 		if (node._parent !== null) {
 			node._parent.removeChild(node);
+		} else if (node._nodeType === 2 /* NODE_ATTRIBUTE */) {
+			const attr = node as unknown as Attr;
+			if (attr._ownerElement !== null) {
+				attr._ownerElement.removeAttributeNode(attr);
+			}
 		}
 		node._adoptInto(this);
 		return node;

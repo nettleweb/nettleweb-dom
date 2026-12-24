@@ -8,6 +8,9 @@ import type { CSSStyleDeclaration } from "../css/style-declaration.ts";
 import type { CSSStyleSheet } from "../css/rules.ts";
 import { hooks } from "../internal/hooks.ts";
 
+import { DOMException } from "./exceptions.ts";
+import { asciiLower } from "../internal/char.ts";
+
 function camelToDataAttr(prop: string): string {
 	let out = "data-";
 	for (let i = 0; i < prop.length; i++) {
@@ -19,6 +22,21 @@ function camelToDataAttr(prop: string): string {
 		}
 	}
 	return out;
+}
+
+function validateDataProp(prop: string): string {
+	for (let i = 0; i + 1 < prop.length; i++) {
+		if (prop.charCodeAt(i) === 45) {
+			const next = prop.charCodeAt(i + 1);
+			if (next >= 97 && next <= 122) {
+				throw new DOMException(
+					`The dataset property name '${prop}' is not valid.`,
+					"SyntaxError",
+				);
+			}
+		}
+	}
+	return camelToDataAttr(prop);
 }
 
 function dataAttrToCamel(attr: string): string {
@@ -53,7 +71,7 @@ function createDataset(el: Element): Record<string, string | undefined> {
 		},
 		set(_t, prop, value) {
 			if (typeof prop !== "string") return false;
-			el.setAttribute(camelToDataAttr(prop), String(value));
+			el.setAttribute(validateDataProp(prop), String(value));
 			return true;
 		},
 		deleteProperty(_t, prop) {
@@ -132,7 +150,20 @@ export class HTMLElement extends Element {
 
 	get tabIndex(): number {
 		const v = this.getAttribute("tabindex");
-		if (v === null) return -1;
+		if (v === null) {
+			const ln = this.localName;
+			if (
+				(ln === "a" && this.hasAttribute("href")) ||
+				ln === "button" ||
+				ln === "input" ||
+				ln === "select" ||
+				ln === "textarea" ||
+				ln === "iframe"
+			) {
+				return 0;
+			}
+			return -1;
+		}
 		const n = parseInt(v, 10);
 		return Number.isNaN(n) ? -1 : n;
 	}
@@ -186,14 +217,14 @@ export class HTMLHeadingElement extends HTMLElement { }
 export class HTMLCanvasElement extends HTMLElement {
 	get width(): number {
 		const n = parseInt(this.getAttribute("width") ?? "", 10);
-		return Number.isNaN(n) ? 300 : n;
+		return Number.isNaN(n) || n < 0 ? 300 : n;
 	}
 	set width(v: number) {
 		this.setAttribute("width", String(v >>> 0));
 	}
 	get height(): number {
 		const n = parseInt(this.getAttribute("height") ?? "", 10);
-		return Number.isNaN(n) ? 150 : n;
+		return Number.isNaN(n) || n < 0 ? 150 : n;
 	}
 	set height(v: number) {
 		this.setAttribute("height", String(v >>> 0));
@@ -218,7 +249,22 @@ export class HTMLTemplateElement extends HTMLElement {
 	}
 
 	override get innerHTML(): string {
-		return super.innerHTML;
+		if (this._ownerDocument !== null && !this._ownerDocument._isHTML) {
+			if (hooks.serializeXML === null) {
+				throw new Error("XML serializer is not initialized.");
+			}
+			let out = "";
+			let c = this.content._first;
+			while (c !== null) {
+				out += hooks.serializeXML(c, true);
+				c = c._next;
+			}
+			return out;
+		}
+		if (hooks.serializeHTMLChildren === null) {
+			throw new Error("HTML serializer is not initialized.");
+		}
+		return hooks.serializeHTMLChildren(this.content);
 	}
 
 	override set innerHTML(value: string) {
@@ -233,8 +279,11 @@ export class HTMLTemplateElement extends HTMLElement {
 		while (c !== null) {
 			const next = c._next;
 			frag._removeChildFast(c);
-			if (c._ownerDocument !== this.content._ownerDocument) {
-				c._adoptInto(this.content._ownerDocument!);
+			if (
+				this.content._ownerDocument !== null &&
+				c._ownerDocument !== this.content._ownerDocument
+			) {
+				c._adoptInto(this.content._ownerDocument);
 			}
 			this.content._appendChildFast(c);
 			c = next;
@@ -377,14 +426,14 @@ export class HTMLImageElement extends HTMLElement {
 	}
 	get width(): number {
 		const n = parseInt(this.getAttribute("width") ?? "", 10);
-		return Number.isNaN(n) ? 0 : n;
+		return Number.isNaN(n) || n < 0 ? 0 : n;
 	}
 	set width(v: number) {
 		this.setAttribute("width", String(v >>> 0));
 	}
 	get height(): number {
 		const n = parseInt(this.getAttribute("height") ?? "", 10);
-		return Number.isNaN(n) ? 0 : n;
+		return Number.isNaN(n) || n < 0 ? 0 : n;
 	}
 	set height(v: number) {
 		this.setAttribute("height", String(v >>> 0));
@@ -462,7 +511,8 @@ export class HTMLInputElement extends HTMLElement {
 
 export class HTMLButtonElement extends HTMLElement {
 	get type(): string {
-		return this.getAttribute("type") ?? "submit";
+		const v = this.getAttribute("type");
+		return v === null ? "submit" : asciiLower(v);
 	}
 	set type(v: string) {
 		this.setAttribute("type", String(v));
@@ -577,7 +627,8 @@ export class HTMLFormElement extends HTMLElement {
 		this.setAttribute("action", String(v));
 	}
 	get method(): string {
-		return this.getAttribute("method") ?? "get";
+		const v = this.getAttribute("method");
+		return v === null ? "get" : asciiLower(v);
 	}
 	set method(v: string) {
 		this.setAttribute("method", String(v));
