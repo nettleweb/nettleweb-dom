@@ -79,3 +79,6 @@ npm run build
 cd bench
 npm run bench
 ```
+
+## License
+This repository is licensed under the MIT + NO CLAUDE License (`MITNC-1.0`). You are free to modify or redistribute this project under the terms stated in `LICENSE.md`.
