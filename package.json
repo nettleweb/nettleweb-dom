@@ -7,16 +7,15 @@
 	"description": "High-performance, standards-compliant, zero-dependency DOM, HTML5, XML, SVG, and CSSOM parser for any JavaScript environment.",
 	"type": "module",
 	"main": "./dist/index.js",
-	"types": "./dist/index.d.ts",
+	"types": "./types/types.d.ts",
 	"files": [
 		"/dist/",
 		"/types/"
 	],
 	"exports": {
-		".": {
-			"types": "./dist/index.d.ts",
-			"import": "./dist/index.js"
-		}
+		"types": "./types/types.d.ts",
+		"import": "./dist/index.js",
+		"require": "./dist/index.js"
 	},
 	"bugs": {
 		"url": "https://github.com/nettleweb/nettleweb-dom/issues",

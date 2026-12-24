@@ -6,7 +6,7 @@
 		"bench:bun": "bun bench.mjs"
 	},
 	"dependencies": {
-		"jsdom": "latest",
-		"linkedom": "latest"
+		"jsdom": "^31.3.0",
+		"linkedom": "^0.18.15"
 	}
 }

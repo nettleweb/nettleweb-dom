@@ -72,11 +72,15 @@ Versions: @nettleweb/dom 0.1.0 | linkedom 0.18.15 | jsdom 31.3.0
 ### Running benchmark locally
 Clone the repository and running the commands below:
 ```sh
+# Install build tools
+npm install
+
 # Compile TypeScript source code
 npm run build
 
 # Run benchmark tests
 cd bench
+npm install
 npm run bench
 ```
 
