@@ -48,6 +48,29 @@ export interface HTMLToken {
 	forceQuirks: boolean;
 }
 
+// Fast ASCII classification lookup table (0..127) for tokenizer hot loops.
+const F_WS = 1; // \t \n \f \r ' '
+const F_TAG_STOP = 2; // ws, '/', '>'
+const F_ATTR_STOP = 4; // ws, '/', '>', '='
+const F_UPPER = 8; // A-Z
+const F_NULL = 16; // \0
+const F_DQUOTE_STOP = 32; // '"', '&', '\0'
+const F_SQUOTE_STOP = 64; // "'", '&', '\0'
+const F_UNQ_STOP = 128; // ws, '>', '&', '\0'
+
+const CC_TABLE = new Uint8Array(128);
+CC_TABLE[0] = F_NULL | F_DQUOTE_STOP | F_SQUOTE_STOP | F_UNQ_STOP;
+for (const ws of [9, 10, 12, 13, 32]) {
+	CC_TABLE[ws] |= F_WS | F_TAG_STOP | F_ATTR_STOP | F_UNQ_STOP;
+}
+CC_TABLE[47 /* / */] |= F_TAG_STOP | F_ATTR_STOP;
+CC_TABLE[62 /* > */] |= F_TAG_STOP | F_ATTR_STOP | F_UNQ_STOP;
+CC_TABLE[61 /* = */] |= F_ATTR_STOP;
+CC_TABLE[34 /* " */] |= F_DQUOTE_STOP;
+CC_TABLE[39 /* ' */] |= F_SQUOTE_STOP;
+CC_TABLE[38 /* & */] |= F_DQUOTE_STOP | F_SQUOTE_STOP | F_UNQ_STOP;
+for (let c = 65; c <= 90; c++) CC_TABLE[c] |= F_UPPER;
+
 export class HTMLTokenizer {
 	input: string;
 	len: number;
@@ -55,6 +78,16 @@ export class HTMLTokenizer {
 	state: number = STATE_DATA;
 	lastStartTagName: string = "";
 	foreign: boolean = false;
+	/** @internal Pooled attribute buffers used by nextTokenFast() to avoid per-tag allocations. */
+	attrNames: string[] = [];
+	/** @internal */
+	attrValues: string[] = [];
+	/** @internal */
+	attrCount: number = 0;
+	/** @internal */
+	fastMode: boolean = false;
+	/** @internal */
+	tokHasNull: boolean = false;
 	tok: HTMLToken = {
 		kind: 0,
 		name: "",
@@ -91,16 +124,38 @@ export class HTMLTokenizer {
 		t.systemId = "";
 		t.hasSystemId = false;
 		t.forceQuirks = false;
+		this.attrCount = 0;
+		this.tokHasNull = false;
 		return t;
 	}
 
 	nextToken(): HTMLToken {
+		this.fastMode = false;
 		while (true) {
 			const t = this.resetToken();
 			if (this.state === STATE_DATA) this.dataState(t);
 			else if (this.state === STATE_RCDATA) this.rawState(t, true);
 			else if (this.state === STATE_RAWTEXT) this.rawState(t, false);
 			else if (this.state === STATE_SCRIPT) this.scriptState(t);
+			else this.plaintextState(t);
+			if (t.kind !== 0) return t;
+		}
+	}
+
+	/** @internal Zero-allocation token loop for HTMLTreeBuilder. */
+	nextTokenFast(): HTMLToken {
+		this.fastMode = true;
+		const t = this.tok;
+		while (true) {
+			t.kind = 0;
+			t.selfClosing = false;
+			this.attrCount = 0;
+			this.tokHasNull = false;
+			const st = this.state;
+			if (st === STATE_DATA) this.dataState(t);
+			else if (st === STATE_RCDATA) this.rawState(t, true);
+			else if (st === STATE_RAWTEXT) this.rawState(t, false);
+			else if (st === STATE_SCRIPT) this.scriptState(t);
 			else this.plaintextState(t);
 			if (t.kind !== 0) return t;
 		}
@@ -127,6 +182,7 @@ export class HTMLTokenizer {
 		if (c === 0) {
 			t.kind = TOKEN_CHARS;
 			t.data = "\u0000";
+			this.tokHasNull = true;
 			this.pos = p + 1;
 			return;
 		}
@@ -136,6 +192,7 @@ export class HTMLTokenizer {
 			if (decoded !== null) {
 				t.kind = TOKEN_CHARS;
 				t.data = decoded;
+				if (decoded.charCodeAt(0) === 0) this.tokHasNull = true;
 				return;
 			}
 			t.kind = TOKEN_CHARS;
@@ -394,6 +451,11 @@ export class HTMLTokenizer {
 	}
 
 	private parseDoctype(t: HTMLToken): void {
+		t.name = "";
+		t.publicId = "";
+		t.systemId = "";
+		t.hasSystemId = false;
+		t.forceQuirks = false;
 		const s = this.input;
 		const len = this.len;
 		let p = this.pos;
@@ -553,22 +615,42 @@ export class HTMLTokenizer {
 	private readTag(t: HTMLToken, isEnd: boolean): void {
 		const s = this.input;
 		const len = this.len;
+		const table = CC_TABLE;
+		const fast = this.fastMode;
 		let p = this.pos;
 		const nameStart = p;
+		let nameHasUpper = false;
+		let nameHasNull = false;
 		// Tag name
 		while (p < len) {
 			const cc = s.charCodeAt(p);
-			if (isAsciiWhitespace(cc) || cc === CC_SLASH || cc === CC_GT) break;
+			if (cc < 128) {
+				const f = table[cc];
+				if (f !== 0) {
+					if ((f & F_TAG_STOP) !== 0) break;
+					if ((f & F_UPPER) !== 0) nameHasUpper = true;
+					else if ((f & F_NULL) !== 0) nameHasNull = true;
+				}
+			}
 			p++;
 		}
 		let name = s.slice(nameStart, p);
-		if (name.indexOf("\u0000") !== -1) name = name.replace(/\u0000/g, "\ufffd");
-		t.name = asciiLower(name);
-		const attrs: HTMLAttr[] | null = isEnd ? null : [];
+		if (nameHasNull) name = name.replace(/\u0000/g, "\ufffd");
+		t.name = nameHasUpper ? asciiLower(name) : name;
+
+		const attrNames = this.attrNames;
+		const attrValues = this.attrValues;
+		let attrCount = 0;
+		const attrs: HTMLAttr[] | null = isEnd || fast ? null : [];
 		let selfClosing = false;
 		let closed = false;
+
 		while (p < len) {
-			while (p < len && isAsciiWhitespace(s.charCodeAt(p))) p++;
+			while (p < len) {
+				const ws = s.charCodeAt(p);
+				if (ws > 32 || (table[ws] & F_WS) === 0) break;
+				p++;
+			}
 			if (p >= len) break;
 			const cc = s.charCodeAt(p);
 			if (cc === CC_GT) {
@@ -588,53 +670,78 @@ export class HTMLTokenizer {
 			}
 			// Attribute name (leading '=' is part of the attribute name per §13.2.5.32)
 			const attrStart = p;
-			if (p < len && s.charCodeAt(p) === CC_EQ) {
+			let attrHasUpper = false;
+			let attrHasNull = false;
+			if (cc === CC_EQ) {
 				p++;
 			}
 			while (p < len) {
 				const c = s.charCodeAt(p);
-				if (isAsciiWhitespace(c) || c === CC_SLASH || c === CC_GT || c === CC_EQ) break;
+				if (c < 128) {
+					const f = table[c];
+					if (f !== 0) {
+						if ((f & F_ATTR_STOP) !== 0) break;
+						if ((f & F_UPPER) !== 0) attrHasUpper = true;
+						else if ((f & F_NULL) !== 0) attrHasNull = true;
+					}
+				}
 				p++;
 			}
 			let attrName = s.slice(attrStart, p);
-			if (attrName.indexOf("\u0000") !== -1) attrName = attrName.replace(/\u0000/g, "\ufffd");
-			attrName = asciiLower(attrName);
-			while (p < len && isAsciiWhitespace(s.charCodeAt(p))) p++;
+			if (attrHasNull) attrName = attrName.replace(/\u0000/g, "\ufffd");
+			if (attrHasUpper) attrName = asciiLower(attrName);
+			while (p < len) {
+				const ws = s.charCodeAt(p);
+				if (ws > 32 || (table[ws] & F_WS) === 0) break;
+				p++;
+			}
 			let value = "";
+			let valHasNull = false;
 			if (p < len && s.charCodeAt(p) === CC_EQ) {
 				p++;
-				while (p < len && isAsciiWhitespace(s.charCodeAt(p))) p++;
+				while (p < len) {
+					const ws = s.charCodeAt(p);
+					if (ws > 32 || (table[ws] & F_WS) === 0) break;
+					p++;
+				}
 				if (p < len) {
 					const q = s.charCodeAt(p);
 					if (q === CC_DQUOTE || q === CC_SQUOTE) {
 						p++;
 						const valStart = p;
+						const stopMask = q === CC_DQUOTE ? F_DQUOTE_STOP : F_SQUOTE_STOP;
 						let chunk = valStart;
 						let buf = "";
+						let closedQuote = false;
 						while (p < len) {
 							const c = s.charCodeAt(p);
-							if (c === q) {
-								if (buf.length === 0) value = s.slice(valStart, p);
-								else value = buf + s.slice(chunk, p);
-								p++;
-								break;
-							}
-							if (c === CC_AMP) {
-								const decoded = this.charRefAt(p, true);
-								if (decoded !== null) {
-									const ref = this.ref;
-									buf += s.slice(chunk, p) + decoded;
-									p = ref.end;
-									chunk = p;
-									continue;
+							if (c < 128 && (table[c] & stopMask) !== 0) {
+								if (c === q) {
+									if (buf.length === 0) value = s.slice(valStart, p);
+									else value = buf + s.slice(chunk, p);
+									p++;
+									closedQuote = true;
+									break;
+								}
+								if (c === CC_AMP) {
+									const decoded = this.charRefAt(p, true);
+									if (decoded !== null) {
+										const ref = this.ref;
+										buf += s.slice(chunk, p) + decoded;
+										p = ref.end;
+										chunk = p;
+										continue;
+									}
+								} else {
+									// c === 0
+									valHasNull = true;
 								}
 							}
 							p++;
 						}
-						if (p >= len && buf.length > 0) {
-							value = buf + s.slice(chunk, p);
-						} else if (p >= len) {
-							value = s.slice(valStart, p);
+						if (!closedQuote) {
+							if (buf.length > 0) value = buf + s.slice(chunk, p);
+							else value = s.slice(valStart, p);
 						}
 					} else {
 						const valStart = p;
@@ -642,16 +749,25 @@ export class HTMLTokenizer {
 						let buf = "";
 						while (p < len) {
 							const c = s.charCodeAt(p);
-							if (isAsciiWhitespace(c) || c === CC_GT) break;
-							if (c === CC_AMP) {
-								const decoded = this.charRefAt(p, true);
-								if (decoded !== null) {
-									const ref = this.ref;
-									buf += s.slice(chunk, p) + decoded;
-									p = ref.end;
-									chunk = p;
+							if (c < 128 && (table[c] & F_UNQ_STOP) !== 0) {
+								if (c === CC_AMP) {
+									const decoded = this.charRefAt(p, true);
+									if (decoded !== null) {
+										const ref = this.ref;
+										buf += s.slice(chunk, p) + decoded;
+										p = ref.end;
+										chunk = p;
+										continue;
+									}
+									p++;
 									continue;
 								}
+								if (c === 0) {
+									valHasNull = true;
+									p++;
+									continue;
+								}
+								break;
 							}
 							p++;
 						}
@@ -660,11 +776,24 @@ export class HTMLTokenizer {
 					}
 				}
 			}
-			if (value.indexOf("\u0000") !== -1) {
+			if (valHasNull) {
 				value = value.replace(/\u0000/g, "\ufffd");
 			}
-			if (attrName.length > 0) {
-				if (attrs !== null) {
+			if (!isEnd && attrName.length > 0) {
+				if (fast) {
+					let dup = false;
+					for (let i = 0; i < attrCount; i++) {
+						if (attrNames[i] === attrName) {
+							dup = true;
+							break;
+						}
+					}
+					if (!dup) {
+						attrNames[attrCount] = attrName;
+						attrValues[attrCount] = value;
+						attrCount++;
+					}
+				} else if (attrs !== null) {
 					let dup = false;
 					for (let i = 0; i < attrs.length; i++) {
 						if (attrs[i].name === attrName) {
@@ -687,6 +816,7 @@ export class HTMLTokenizer {
 		} else {
 			t.kind = TOKEN_START_TAG;
 			t.attrs = attrs;
+			this.attrCount = attrCount;
 			t.selfClosing = selfClosing;
 			this.lastStartTagName = t.name;
 		}
@@ -788,22 +918,38 @@ export class HTMLTokenizer {
 		let chunk = start;
 		let out = "";
 		let stop = -1;
-		while (p < len) {
-			const cc = s.charCodeAt(p);
-			if (cc === CC_LT && this.isAppropriateEndTagAt(p) !== -1) {
-				stop = p;
-				break;
-			}
-			if (decodeEntities && cc === CC_AMP) {
-				const decoded = this.charRefAt(p, false);
-				if (decoded !== null) {
-					out += s.slice(chunk, p) + decoded;
-					p = this.ref.end;
-					chunk = p;
-					continue;
+		if (!decodeEntities) {
+			while (p < len) {
+				const lt = s.indexOf("<", p);
+				if (lt === -1) {
+					p = len;
+					break;
 				}
+				if (this.isAppropriateEndTagAt(lt) !== -1) {
+					stop = lt;
+					p = lt;
+					break;
+				}
+				p = lt + 1;
 			}
-			p++;
+		} else {
+			while (p < len) {
+				const cc = s.charCodeAt(p);
+				if (cc === CC_LT && this.isAppropriateEndTagAt(p) !== -1) {
+					stop = p;
+					break;
+				}
+				if (cc === CC_AMP) {
+					const decoded = this.charRefAt(p, false);
+					if (decoded !== null) {
+						out += s.slice(chunk, p) + decoded;
+						p = this.ref.end;
+						chunk = p;
+						continue;
+					}
+				}
+				p++;
+			}
 		}
 		if (stop === start) {
 			this.emitRawEndTag(t, start);
@@ -847,18 +993,22 @@ export class HTMLTokenizer {
 		while (i < len) {
 			const cc = s.charCodeAt(i);
 			if (state === ST_DATA) {
-				if (cc === CC_LT) {
-					if (
-						s.charCodeAt(i + 1) === CC_SLASH &&
-						this.isAppropriateEndTagAt(i) !== -1
-					) {
-						break;
-					}
-					if (s.startsWith("<!--", i)) {
-						state = ST_ESCAPED_DASH_DASH;
-						i += 4;
-						continue;
-					}
+				const lt = s.indexOf("<", i);
+				if (lt === -1) {
+					i = len;
+					break;
+				}
+				i = lt;
+				if (
+					s.charCodeAt(i + 1) === CC_SLASH &&
+					this.isAppropriateEndTagAt(i) !== -1
+				) {
+					break;
+				}
+				if (s.startsWith("<!--", i)) {
+					state = ST_ESCAPED_DASH_DASH;
+					i += 4;
+					continue;
 				}
 				i++;
 				continue;

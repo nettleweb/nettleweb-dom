@@ -427,8 +427,20 @@ export abstract class Node extends EventTarget {
 			}
 			for (let i = 0; i < a._attrs.length; i++) {
 				const attrA = a._attrs[i];
-				const attrB = b.getAttributeNodeNS(attrA.namespaceURI, attrA.localName);
-				if (attrB === null || attrA.value !== attrB.value) return false;
+				const attrsB = b._attrs;
+				let found = false;
+				for (let j = 0; j < attrsB.length; j++) {
+					const attrB = attrsB[j];
+					if (
+						attrB.namespaceURI === attrA.namespaceURI &&
+						attrB.localName === attrA.localName
+					) {
+						if (attrB._value !== attrA._value) return false;
+						found = true;
+						break;
+					}
+				}
+				if (!found) return false;
 			}
 		} else if (nt === NODE_ATTRIBUTE) {
 			const a = this as unknown as {
@@ -538,7 +550,8 @@ export abstract class Node extends EventTarget {
 			const el = this as unknown as Element;
 			const attrs = el._attrs;
 			for (let i = 0; i < attrs.length; i++) {
-				attrs[i]._ownerDocument = doc;
+				const node = attrs[i]._node;
+				if (node !== null) node._ownerDocument = doc;
 			}
 			if (el._shadowRoot !== null) {
 				el._shadowRoot._adoptInto(doc);
@@ -961,8 +974,10 @@ export abstract class Node extends EventTarget {
 			const ownerEl = (childA._parent ??
 				(childA as unknown as { ownerElement: Element | null }).ownerElement) as unknown as Element;
 			const attrs = ownerEl._attrs;
-			const idxA = attrs.indexOf(childA as unknown as (typeof attrs)[0]);
-			const idxB = attrs.indexOf(childB as unknown as (typeof attrs)[0]);
+			const entryA = (childA as unknown as { _entry: (typeof attrs)[0] | null })._entry;
+			const entryB = (childB as unknown as { _entry: (typeof attrs)[0] | null })._entry;
+			const idxA = entryA !== null ? attrs.indexOf(entryA) : -1;
+			const idxB = entryB !== null ? attrs.indexOf(entryB) : -1;
 			return (
 				DOC_POS_IMPLEMENTATION_SPECIFIC |
 				(idxA < idxB ? DOC_POS_FOLLOWING : DOC_POS_PRECEDING)

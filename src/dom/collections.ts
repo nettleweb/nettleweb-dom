@@ -63,6 +63,108 @@ function wrapIndexed<T extends object, Item>(
 	});
 }
 
+function joinTokens(tokens: string[]): string {
+	const len = tokens.length;
+	if (len === 0) return "";
+	let out = tokens[0];
+	for (let i = 1; i < len; i++) {
+		out += " " + tokens[i];
+	}
+	return out;
+}
+
+const INDEXED_HANDLER: ProxyHandler<{ item(i: number): unknown }> = {
+	get(obj, prop, receiver) {
+		if (typeof prop === "string") {
+			const c0 = prop.charCodeAt(0);
+			if (c0 >= 48 && c0 <= 57) {
+				const idx = isArrayIndex(prop);
+				if (idx !== -1) {
+					const val = obj.item(idx);
+					return val === null ? undefined : val;
+				}
+			}
+		}
+		return Reflect.get(obj, prop, receiver);
+	},
+	has(obj, prop) {
+		if (typeof prop === "string") {
+			const c0 = prop.charCodeAt(0);
+			if (c0 >= 48 && c0 <= 57) {
+				const idx = isArrayIndex(prop);
+				if (idx !== -1) {
+					return obj.item(idx) !== null;
+				}
+			}
+		}
+		return Reflect.has(obj, prop);
+	},
+};
+
+const NAMED_INDEXED_HANDLER: ProxyHandler<{
+	item(i: number): unknown;
+	namedItem(name: string): unknown;
+}> = {
+	get(obj, prop, receiver) {
+		const idx = isArrayIndex(prop);
+		if (idx !== -1) {
+			const val = obj.item(idx);
+			return val === null ? undefined : val;
+		}
+		if (prop in obj) {
+			return Reflect.get(obj, prop, receiver);
+		}
+		if (typeof prop === "string") {
+			const named = obj.namedItem(prop);
+			if (named !== null) return named;
+		}
+		return undefined;
+	},
+	has(obj, prop) {
+		const idx = isArrayIndex(prop);
+		if (idx !== -1) {
+			return obj.item(idx) !== null;
+		}
+		if (Reflect.has(obj, prop)) return true;
+		if (typeof prop === "string") {
+			return obj.namedItem(prop) !== null;
+		}
+		return false;
+	},
+};
+
+const NAMED_ATTR_HANDLER: ProxyHandler<{
+	item(i: number): unknown;
+	getNamedItem(name: string): unknown;
+}> = {
+	get(obj, prop, receiver) {
+		const idx = isArrayIndex(prop);
+		if (idx !== -1) {
+			const val = obj.item(idx);
+			return val === null ? undefined : val;
+		}
+		if (prop in obj) {
+			return Reflect.get(obj, prop, receiver);
+		}
+		if (typeof prop === "string") {
+			const named = obj.getNamedItem(prop);
+			if (named !== null) return named;
+		}
+		return undefined;
+	},
+	has(obj, prop) {
+		const idx = isArrayIndex(prop);
+		if (idx !== -1) {
+			return obj.item(idx) !== null;
+		}
+		if (Reflect.has(obj, prop)) return true;
+		if (typeof prop === "string") {
+			return obj.getNamedItem(prop) !== null;
+		}
+		return false;
+	},
+};
+
 export class NodeList<T extends Node = Node> implements Iterable<T> {
 	[index: number]: T;
 	/** @internal */
@@ -70,7 +172,7 @@ export class NodeList<T extends Node = Node> implements Iterable<T> {
 
 	constructor(getItems: () => T[]) {
 		this._getItems = getItems;
-		return wrapIndexed(this, (obj, i) => obj.item(i));
+		return new Proxy(this, INDEXED_HANDLER as ProxyHandler<NodeList<T>>);
 	}
 
 	get length(): number {
@@ -122,11 +224,7 @@ export class HTMLCollection<T extends Element = Element>
 
 	constructor(getItems: () => T[]) {
 		this._getItems = getItems;
-		return wrapIndexed(
-			this,
-			(obj, i) => obj.item(i),
-			(obj, name) => obj.namedItem(name),
-		);
+		return new Proxy(this, NAMED_INDEXED_HANDLER as ProxyHandler<HTMLCollection<T>>);
 	}
 
 	get length(): number {
@@ -168,11 +266,7 @@ export class NamedNodeMap implements Iterable<Attr> {
 
 	constructor(owner: Element) {
 		this._owner = owner;
-		return wrapIndexed(
-			this,
-			(obj, i) => obj.item(i),
-			(obj, name) => obj.getNamedItem(name),
-		);
+		return new Proxy(this, NAMED_ATTR_HANDLER as ProxyHandler<NamedNodeMap>);
 	}
 
 	get length(): number {
@@ -182,7 +276,7 @@ export class NamedNodeMap implements Iterable<Attr> {
 	item(index: number): Attr | null {
 		const i = index >>> 0;
 		const attrs = this._owner._attrs;
-		return i < attrs.length ? attrs[i] : null;
+		return i < attrs.length ? this._owner._materializeAttr(attrs[i]) : null;
 	}
 
 	getNamedItem(qualifiedName: string): Attr | null {
@@ -224,7 +318,13 @@ export class NamedNodeMap implements Iterable<Attr> {
 	}
 
 	[Symbol.iterator](): IterableIterator<Attr> {
-		return this._owner._attrs.slice().values();
+		const owner = this._owner;
+		const attrs = owner._attrs;
+		const out = new Array<Attr>(attrs.length);
+		for (let i = 0; i < attrs.length; i++) {
+			out[i] = owner._materializeAttr(attrs[i]);
+		}
+		return out.values();
 	}
 }
 
@@ -259,26 +359,77 @@ function validateToken(token: string): void {
 	}
 }
 
+const TOKENLIST_HANDLER: ProxyHandler<DOMTokenList> = {
+	get(obj, prop) {
+		if (typeof prop === "string") {
+			const c0 = prop.charCodeAt(0);
+			if (c0 >= 48 && c0 <= 57) {
+				const idx = isArrayIndex(prop);
+				if (idx !== -1) {
+					const val = obj.item(idx);
+					return val === null ? undefined : val;
+				}
+			}
+		}
+		return Reflect.get(obj, prop, obj);
+	},
+	has(obj, prop) {
+		if (typeof prop === "string") {
+			const c0 = prop.charCodeAt(0);
+			if (c0 >= 48 && c0 <= 57) {
+				const idx = isArrayIndex(prop);
+				if (idx !== -1) {
+					return obj.item(idx) !== null;
+				}
+			}
+		}
+		return Reflect.has(obj, prop);
+	},
+};
+
 export class DOMTokenList implements Iterable<string> {
 	[index: number]: string;
 	/** @internal */
 	_owner: Element;
 	/** @internal */
 	_attrName: string;
+	/** @internal */
+	_cache: string[] | null = null;
+	/** @internal */
+	_cacheVer: number = -1;
 
 	constructor(owner: Element, attrName: string) {
 		this._owner = owner;
 		this._attrName = attrName;
-		return wrapIndexed(this, (obj, i) => obj.item(i));
+		// Bind methods to raw instance so internal `this._*` accesses bypass Proxy traps.
+		const self = this;
+		this.item = self.item.bind(self);
+		this.contains = self.contains.bind(self);
+		this.add = self.add.bind(self);
+		this.remove = self.remove.bind(self);
+		this.toggle = self.toggle.bind(self);
+		this.replace = self.replace.bind(self);
+		this.forEach = self.forEach.bind(self);
+		this.toString = self.toString.bind(self);
+		return new Proxy(this, TOKENLIST_HANDLER);
 	}
 
 	private _tokens(): string[] {
-		const val = this._owner.getAttribute(this._attrName);
-		return val ? splitTokens(val) : [];
+		const owner = this._owner;
+		if (this._cache !== null && this._cacheVer === owner._attrVersion) {
+			return this._cache;
+		}
+		const val = owner._getAttrValueExact(this._attrName);
+		const tokens = val ? splitTokens(val) : [];
+		this._cache = tokens;
+		this._cacheVer = owner._attrVersion;
+		return tokens;
 	}
 
 	private _commit(tokens: string[]): void {
-		this._owner.setAttribute(this._attrName, tokens.join(" "));
+		this._owner._setAttrExactFast(this._attrName, joinTokens(tokens));
+		this._cache = tokens;
+		this._cacheVer = this._owner._attrVersion;
 	}
 
 	get length(): number {
@@ -286,11 +437,12 @@ export class DOMTokenList implements Iterable<string> {
 	}
 
 	get value(): string {
-		return this._owner.getAttribute(this._attrName) ?? "";
+		return this._owner._getAttrValueExact(this._attrName) ?? "";
 	}
 
 	set value(v: string) {
-		this._owner.setAttribute(this._attrName, String(v));
+		this._owner._setAttrExactFast(this._attrName, String(v));
+		this._cache = null;
 	}
 
 	item(index: number): string | null {
@@ -304,7 +456,7 @@ export class DOMTokenList implements Iterable<string> {
 	}
 
 	private _update(tokens: string[]): void {
-		if (tokens.length === 0 && this._owner.getAttribute(this._attrName) === null) {
+		if (tokens.length === 0 && this._owner._getAttrValueExact(this._attrName) === null) {
 			return;
 		}
 		this._commit(tokens);
@@ -312,38 +464,69 @@ export class DOMTokenList implements Iterable<string> {
 
 	add(...tokens: string[]): void {
 		const len = tokens.length;
-		const strs = new Array<string>(len);
-		for (let i = 0; i < len; i++) {
-			const s = String(tokens[i]);
+		if (len === 1) {
+			const s = String(tokens[0]);
 			validateToken(s);
-			strs[i] = s;
+			const list = this._tokens();
+			if (list.indexOf(s) === -1) {
+				list.push(s);
+				this._commit(list);
+			} else if (this._owner._getAttrValueExact(this._attrName) !== null) {
+				this._commit(list);
+			}
+			return;
+		}
+		for (let i = 0; i < len; i++) {
+			validateToken(String(tokens[i]));
 		}
 		const list = this._tokens();
+		let changed = false;
 		for (let i = 0; i < len; i++) {
-			const t = strs[i];
-			if (list.indexOf(t) === -1) {
-				list.push(t);
+			const s = String(tokens[i]);
+			if (list.indexOf(s) === -1) {
+				list.push(s);
+				changed = true;
 			}
 		}
-		this._update(list);
+		if (changed) {
+			this._commit(list);
+		} else {
+			this._update(list);
+		}
 	}
 
 	remove(...tokens: string[]): void {
 		const len = tokens.length;
-		const strs = new Array<string>(len);
-		for (let i = 0; i < len; i++) {
-			const s = String(tokens[i]);
+		if (len === 1) {
+			const s = String(tokens[0]);
 			validateToken(s);
-			strs[i] = s;
-		}
-		const list = this._tokens();
-		for (let i = 0; i < len; i++) {
-			const idx = list.indexOf(strs[i]);
+			const list = this._tokens();
+			const idx = list.indexOf(s);
 			if (idx !== -1) {
 				list.splice(idx, 1);
+				this._commit(list);
+			} else {
+				this._update(list);
+			}
+			return;
+		}
+		for (let i = 0; i < len; i++) {
+			validateToken(String(tokens[i]));
+		}
+		const list = this._tokens();
+		let changed = false;
+		for (let i = 0; i < len; i++) {
+			const idx = list.indexOf(String(tokens[i]));
+			if (idx !== -1) {
+				list.splice(idx, 1);
+				changed = true;
 			}
 		}
-		this._update(list);
+		if (changed) {
+			this._commit(list);
+		} else {
+			this._update(list);
+		}
 	}
 
 	toggle(token: string, force?: boolean): boolean {
@@ -434,7 +617,7 @@ export class StyleSheetList implements Iterable<CSSStyleSheet> {
 
 	constructor(getSheets: () => CSSStyleSheet[]) {
 		this._getSheets = getSheets;
-		return wrapIndexed(this, (obj, i) => obj.item(i));
+		return new Proxy(this, INDEXED_HANDLER as ProxyHandler<StyleSheetList>);
 	}
 
 	get length(): number {

@@ -9,9 +9,10 @@
 //   :required, :optional, :link, :any-link, :defined, :lang.
 
 import { DOMException } from "../dom/exceptions.ts";
-import { HTML_NAMESPACE, NODE_ELEMENT, NODE_TEXT, NODE_CDATA_SECTION } from "../dom/constants.ts";
+import { HTML_NAMESPACE, NODE_DOCUMENT, NODE_ELEMENT, NODE_TEXT, NODE_CDATA_SECTION } from "../dom/constants.ts";
 import type { Node } from "../dom/node.ts";
 import type { Element } from "../dom/element.ts";
+import type { Document } from "../dom/document.ts";
 import {
 	asciiEqualIgnoreCase,
 	asciiLower,
@@ -62,12 +63,15 @@ const ATTR_SUBSTR = 6; // *=
 
 interface AttrSelector {
 	name: string;
+	nameLower: string;
 	namespace: string | null; // null = no namespace, "*" = any namespace
 	hasNamespace: boolean;
 	op: number;
 	value: string;
+	valueLower: string;
 	ignoreCase: boolean;
 	forceCaseSensitive: boolean;
+	isHtmlCi: boolean;
 }
 
 interface NthFormula {
@@ -322,14 +326,18 @@ function parseAttrSelector(raw: string): AttrSelector {
 	}
 	i = skipCssTrivia(raw, i, len);
 	if (i >= len) {
+		const nameLower = asciiLower(name);
 		return {
 			name,
+			nameLower,
 			namespace,
 			hasNamespace,
 			op: ATTR_EXISTS,
 			value: "",
+			valueLower: "",
 			ignoreCase: false,
 			forceCaseSensitive: false,
+			isHtmlCi: HTML_CI_ATTRS.has(nameLower),
 		};
 	}
 	let op = ATTR_EXISTS;
@@ -391,7 +399,19 @@ function parseAttrSelector(raw: string): AttrSelector {
 			throw new DOMException(`Unexpected trailing tokens in '[${raw}]'.`, "SyntaxError");
 		}
 	}
-	return { name, namespace, hasNamespace, op, value, ignoreCase, forceCaseSensitive };
+	const nameLower = asciiLower(name);
+	return {
+		name,
+		nameLower,
+		namespace,
+		hasNamespace,
+		op,
+		value,
+		valueLower: asciiLower(value),
+		ignoreCase,
+		forceCaseSensitive,
+		isHtmlCi: HTML_CI_ATTRS.has(nameLower),
+	};
 }
 
 function parseNthFormula(arg: string, allowOf: boolean): NthFormula {
@@ -815,9 +835,22 @@ function splitSelectorList(s: string): string[] {
 }
 
 export function compileSelectorList(selector: string): CompiledSelector[] {
+	if (typeof selector === "string") {
+		const rawCached = selectorCache.get(selector);
+		if (rawCached !== undefined) return rawCached;
+	}
 	const str = preprocessCss(String(selector));
 	const cached = selectorCache.get(str);
-	if (cached !== undefined) return cached;
+	if (cached !== undefined) {
+		if (typeof selector === "string" && selector !== str) {
+			if (selectorCache.size >= SELECTOR_CACHE_MAX) {
+				const firstKey = selectorCache.keys().next().value;
+				if (firstKey !== undefined) selectorCache.delete(firstKey);
+			}
+			selectorCache.set(selector, cached);
+		}
+		return cached;
+	}
 
 	const trimmed = str.trim();
 	if (!trimmed) {
@@ -834,17 +867,21 @@ export function compileSelectorList(selector: string): CompiledSelector[] {
 		if (firstKey !== undefined) selectorCache.delete(firstKey);
 	}
 	selectorCache.set(str, list);
+	if (typeof selector === "string" && selector !== str) {
+		selectorCache.set(selector, list);
+	}
 	return list;
 }
 
 function matchAttrValue(
 	actual: string,
 	expected: string,
+	expectedLower: string,
 	op: number,
 	ci: boolean,
 ): boolean {
 	const a = ci ? asciiLower(actual) : actual;
-	const b = ci ? asciiLower(expected) : expected;
+	const b = ci ? expectedLower : expected;
 	switch (op) {
 		case ATTR_EQ:
 			return a === b;
@@ -874,9 +911,8 @@ function matchAttrValue(
 	}
 }
 
-function getAttrForSelector(el: Element, attr: AttrSelector): string | null {
-	const isHTML = el._isHTMLElementInHTMLDoc();
-	const targetName = isHTML ? asciiLower(attr.name) : attr.name;
+function getAttrForSelector(el: Element, attr: AttrSelector, isHTML: boolean): string | null {
+	const targetName = isHTML ? attr.nameLower : attr.name;
 	const attrs = el._attrs;
 	for (let i = 0; i < attrs.length; i++) {
 		const a = attrs[i];
@@ -984,6 +1020,21 @@ function matchLangRange(lang: string, range: string): boolean {
 	return true;
 }
 
+let nthParent: Node | null = null;
+let nthVer = -1;
+let nthEl: Element | null = null;
+let nthIdx = 0;
+
+function resetNthCache(): void {
+	nthParent = null;
+	nthVer = -1;
+	nthEl = null;
+	nthIdx = 0;
+}
+
+const PSEUDO_FIRST_OF_TYPE: PseudoSelector = { name: "first-of-type", arg: "", sub: null, nth: null };
+const PSEUDO_LAST_OF_TYPE: PseudoSelector = { name: "last-of-type", arg: "", sub: null, nth: null };
+
 function matchPseudo(
 	el: Element,
 	pseudo: PseudoSelector,
@@ -1069,17 +1120,48 @@ function matchPseudo(
 		}
 		case "only-of-type":
 			return (
-				matchPseudo(el, { name: "first-of-type", arg: "", sub: null, nth: null }, scopeRoot, hasAnchor) &&
-				matchPseudo(el, { name: "last-of-type", arg: "", sub: null, nth: null }, scopeRoot, hasAnchor)
+				matchPseudo(el, PSEUDO_FIRST_OF_TYPE, scopeRoot, hasAnchor) &&
+				matchPseudo(el, PSEUDO_LAST_OF_TYPE, scopeRoot, hasAnchor)
 			);
 		case "nth-child":
 		case "nth-last-child": {
-			if (el._parent === null || pseudo.nth === null) return false;
+			const parent = el._parent;
+			if (parent === null || pseudo.nth === null) return false;
 			const { a, b, ofSelector } = pseudo.nth;
 			if (ofSelector !== null && !matchCompiledList(el, ofSelector, scopeRoot, hasAnchor)) {
 				return false;
 			}
 			const fromEnd = name === "nth-last-child";
+			if (!fromEnd && ofSelector === null) {
+				const ver = parent._childVersion;
+				let idx = 1;
+				let sib = el._prev;
+				if (parent === nthParent && ver === nthVer && nthEl !== null) {
+					if (el === nthEl) {
+						return matchesAnPlusB(nthIdx, a, b);
+					}
+					while (sib !== null) {
+						if (sib._nodeType === NODE_ELEMENT) {
+							if (sib === nthEl) {
+								idx += nthIdx;
+								break;
+							}
+							idx++;
+						}
+						sib = sib._prev;
+					}
+				} else {
+					while (sib !== null) {
+						if (sib._nodeType === NODE_ELEMENT) idx++;
+						sib = sib._prev;
+					}
+				}
+				nthParent = parent;
+				nthVer = ver;
+				nthEl = el;
+				nthIdx = idx;
+				return matchesAnPlusB(idx, a, b);
+			}
 			let idx = 1;
 			let sib = fromEnd ? el._next : el._prev;
 			while (sib !== null) {
@@ -1326,13 +1408,11 @@ function matchCompound(
 		const isHTML = el._isHTMLElementInHTMLDoc();
 		for (let i = 0; i < attrs.length; i++) {
 			const a = attrs[i];
-			const val = getAttrForSelector(el, a);
+			const val = getAttrForSelector(el, a, isHTML);
 			if (val === null) return false;
 			if (a.op !== ATTR_EXISTS) {
-				const ci =
-					!a.forceCaseSensitive &&
-					(a.ignoreCase || (isHTML && HTML_CI_ATTRS.has(asciiLower(a.name))));
-				if (!matchAttrValue(val, a.value, a.op, ci)) return false;
+				const ci = !a.forceCaseSensitive && (a.ignoreCase || (isHTML && a.isHtmlCi));
+				if (!matchAttrValue(val, a.value, a.valueLower, a.op, ci)) return false;
 			}
 		}
 	}
@@ -1432,13 +1512,123 @@ function matchCompiledList(
 	return false;
 }
 
+function isPureIdCompound(comp: CompoundSelector): boolean {
+	return (
+		comp.combinator === COMB_NONE &&
+		comp.ids !== null &&
+		comp.ids.length === 1 &&
+		comp.tag === null &&
+		comp.classes === null &&
+		comp.attrs === null &&
+		comp.pseudos === null &&
+		!comp.hasNamespace &&
+		!comp.isHasAnchor
+	);
+}
+
+function isPureClassCompound(comp: CompoundSelector): boolean {
+	return (
+		comp.combinator === COMB_NONE &&
+		comp.classes !== null &&
+		comp.classes.length === 1 &&
+		comp.tag === null &&
+		comp.ids === null &&
+		comp.attrs === null &&
+		comp.pseudos === null &&
+		!comp.hasNamespace &&
+		!comp.isHasAnchor
+	);
+}
+
+function isPureTagCompound(comp: CompoundSelector): boolean {
+	return (
+		comp.combinator === COMB_NONE &&
+		comp.tag !== null &&
+		comp.ids === null &&
+		comp.classes === null &&
+		comp.attrs === null &&
+		comp.pseudos === null &&
+		!comp.hasNamespace &&
+		!comp.isHasAnchor
+	);
+}
+
+function getIndexedCandidates(doc: Document, comp: CompoundSelector): Element[] | null {
+	if (doc._quirksMode === "quirks" || comp.isHasAnchor) return null;
+	// 1. Most selective: #id
+	if (comp.ids !== null) {
+		const el = doc._ensureIdIndex().get(comp.ids[0]);
+		return el !== undefined ? [el] : [];
+	}
+	let best: Element[] | null = null;
+	// 2. Class index (choose smallest bucket)
+	if (comp.classes !== null) {
+		const classMap = doc._ensureClassIndex();
+		const classes = comp.classes;
+		for (let i = 0; i < classes.length; i++) {
+			const bucket = classMap.get(classes[i]);
+			if (bucket === undefined || bucket.length === 0) return [];
+			if (best === null || bucket.length < best.length) best = bucket;
+		}
+	}
+	// 3. Tag index (HTML docs when no foreign element shares the tag name)
+	if (
+		comp.tag !== null &&
+		doc._isHTML &&
+		!comp.hasNamespace &&
+		!doc._hasForeignTag(comp.tag)
+	) {
+		const bucket = doc._getHTMLElementsByTagIndexed(comp.tagLower!);
+		if (bucket === null || bucket.length === 0) return [];
+		if (best === null || bucket.length < best.length) best = bucket;
+	}
+	return best;
+}
+
 export function matchesSelector(el: Element, selector: string): boolean {
 	const compiled = compileSelectorList(selector);
+	resetNthCache();
 	return matchCompiledList(el, compiled, el, null);
 }
 
 export function querySelector(root: Node, selector: string): Element | null {
 	const compiled = compileSelectorList(selector);
+	resetNthCache();
+	if (root._nodeType === NODE_DOCUMENT && compiled.length === 1) {
+		const doc = root as unknown as Document;
+		const sel = compiled[0];
+		const comp = sel[0];
+		if (doc._quirksMode !== "quirks") {
+			if (isPureIdCompound(comp)) {
+				return doc._ensureIdIndex().get(comp.ids![0]) ?? null;
+			}
+			// Fast path for non-unique #id? No, _ensureIdIndex keeps first in tree order!
+			const candidates = getIndexedCandidates(doc, comp);
+			if (candidates !== null) {
+				if (candidates.length === 0) return null;
+				if (isPureClassCompound(comp)) return candidates[0];
+				if (
+					isPureTagCompound(comp) &&
+					doc._isHTML &&
+					!doc._hasForeignTag(comp.tag!)
+				) {
+					return candidates[0];
+				}
+				// If #id was used, note there could be duplicate IDs later in the tree;
+				// if the indexed first element doesn't match the full selector, fall through to full scan!
+				if (comp.ids === null) {
+					for (let i = 0; i < candidates.length; i++) {
+						const el = candidates[i];
+						if (matchCompiled(el, sel, 0, root, null)) return el;
+					}
+					return null;
+				}
+				if (matchCompiled(candidates[0], sel, 0, root, null)) {
+					return candidates[0];
+				}
+			}
+		}
+	}
 	const scopeRoot = root;
 	let cur: Node | null = root._first;
 	while (cur !== null) {
@@ -1461,6 +1651,38 @@ export function querySelector(root: Node, selector: string): Element | null {
 
 export function querySelectorAll(root: Node, selector: string): Element[] {
 	const compiled = compileSelectorList(selector);
+	resetNthCache();
+	if (root._nodeType === NODE_DOCUMENT && compiled.length === 1) {
+		const doc = root as unknown as Document;
+		const sel = compiled[0];
+		const comp = sel[0];
+		if (doc._quirksMode !== "quirks" && comp.ids === null) {
+			if (isPureClassCompound(comp)) {
+				const bucket = doc._ensureClassIndex().get(comp.classes![0]);
+				return bucket !== undefined ? bucket.slice() : [];
+			}
+			if (
+				isPureTagCompound(comp) &&
+				doc._isHTML &&
+				!doc._hasForeignTag(comp.tag!)
+			) {
+				const bucket = doc._getHTMLElementsByTagIndexed(comp.tagLower!);
+				return bucket !== null ? bucket.slice() : [];
+			}
+			const candidates = getIndexedCandidates(doc, comp);
+			if (candidates !== null) {
+				const out: Element[] = [];
+				for (let i = 0; i < candidates.length; i++) {
+					const el = candidates[i];
+					if (matchCompiled(el, sel, 0, root, null)) out.push(el);
+				}
+				return out;
+			}
+		} else if (doc._quirksMode !== "quirks" && isPureIdCompound(comp)) {
+			// In case of duplicate IDs in tree, querySelectorAll must return ALL of them,
+			// so only short-circuit if we don't know uniqueness — fall through to full scan.
+		}
+	}
 	const scopeRoot = root;
 	const out: Element[] = [];
 	let cur: Node | null = root._first;

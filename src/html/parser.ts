@@ -78,6 +78,8 @@ const FOREIGN_BREAKOUT = setOf(
 	"b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta nobr ol p pre ruby s small span strong strike sub sup table tt u ul var",
 );
 const SCOPE_DEFAULT_HTML = setOf("applet caption html table td th marquee object template");
+const SCOPE_LIST_ITEM_HTML = setOf("applet caption html table td th marquee object template ol ul");
+const SCOPE_TABLE_HTML = setOf("html table template");
 const MATHML_TEXT_INTEGRATION = setOf("mi mo mn ms mtext");
 const SVG_HTML_INTEGRATION = setOf("foreignObject desc title");
 const SVG_TAG_ADJUST: Record<string, string> = {
@@ -226,6 +228,9 @@ export class HTMLTreeBuilder {
 	fragmentTarget: DocumentFragment | null = null;
 	stopped: boolean = false;
 
+	private _locParent: Node;
+	private _locBefore: Node | null = null;
+
 	constructor(
 		doc: Document,
 		tokenizer: HTMLTokenizer,
@@ -238,10 +243,12 @@ export class HTMLTreeBuilder {
 		this.fragment = fragment;
 		this.contextElement = contextElement;
 		this.fragmentTarget = fragmentTarget;
+		this._locParent = doc;
 	}
 
 	currentNode(): Element | null {
-		return this.stack.length > 0 ? this.stack[this.stack.length - 1] : null;
+		const s = this.stack;
+		return s.length > 0 ? s[s.length - 1] : null;
 	}
 
 	createElement(token: HTMLToken, ns: string): Element {
@@ -251,11 +258,30 @@ export class HTMLTreeBuilder {
 			if (adjusted !== undefined) localName = adjusted;
 		}
 		const el = this.doc._createElementRaw(ns, null, localName);
-		const attrs = token.attrs;
-		if (attrs !== null) {
-			for (let i = 0; i < attrs.length; i++) {
-				const a = attrs[i];
-				this.setElementAttr(el, ns, a.name, a.value);
+		const tok = this.tokenizer;
+		if (tok.fastMode) {
+			const count = tok.attrCount;
+			if (count > 0) {
+				const names = tok.attrNames;
+				const values = tok.attrValues;
+				if (ns === HTML_NAMESPACE) {
+					// Tokenizer guarantees unique attribute names per start tag.
+					for (let i = 0; i < count; i++) {
+						el._setAttributeFast(null, null, names[i], values[i]);
+					}
+				} else {
+					for (let i = 0; i < count; i++) {
+						this.setElementAttr(el, ns, names[i], values[i]);
+					}
+				}
+			}
+		} else {
+			const attrs = token.attrs;
+			if (attrs !== null) {
+				for (let i = 0; i < attrs.length; i++) {
+					const a = attrs[i];
+					this.setElementAttr(el, ns, a.name, a.value);
+				}
 			}
 		}
 		return el;
@@ -314,14 +340,18 @@ export class HTMLTreeBuilder {
 		}
 	}
 
-	insertionLocation(): InsertLocation {
-		const current = this.currentNode();
+	private computeInsertLocation(): void {
+		const stack = this.stack;
+		const len = stack.length;
+		const current = len > 0 ? stack[len - 1] : null;
+		this._locBefore = null;
 		if (
 			this.fragment &&
-			current === this.stack[0] &&
+			current === stack[0] &&
 			this.fragmentTarget !== null
 		) {
-			return { parent: this.fragmentTarget, before: null };
+			this._locParent = this.fragmentTarget;
+			return;
 		}
 		if (
 			this.fosterParenting &&
@@ -329,60 +359,84 @@ export class HTMLTreeBuilder {
 			current.namespaceURI === HTML_NAMESPACE &&
 			TABLE_FOSTER_TARGET.has(current.localName)
 		) {
-			for (let i = this.stack.length - 1; i >= 0; i--) {
-				const el = this.stack[i];
+			for (let i = len - 1; i >= 0; i--) {
+				const el = stack[i];
 				if (el.namespaceURI !== HTML_NAMESPACE) continue;
 				if (el.localName === "template") {
 					const content = templateContent(el);
-					if (content !== null) return { parent: content, before: null };
+					if (content !== null) {
+						this._locParent = content;
+						return;
+					}
 					break;
 				}
 				if (el.localName === "table") {
 					if (el._parent !== null) {
-						return { parent: el._parent, before: el };
+						this._locParent = el._parent;
+						this._locBefore = el;
+						return;
 					}
-					if (i > 0) return { parent: this.stack[i - 1], before: null };
-					return { parent: this.doc, before: null };
+					if (i > 0) {
+						this._locParent = stack[i - 1];
+						return;
+					}
+					this._locParent = this.doc;
+					return;
 				}
 			}
-			return { parent: this.doc, before: null };
+			this._locParent = this.doc;
+			return;
 		}
 		let parent: Node = current !== null ? current : this.doc;
-		if (current !== null) {
+		if (current !== null && this.templateModes.length > 0) {
 			const content = templateContent(current);
 			if (content !== null) parent = content;
 		}
-		return { parent, before: null };
+		this._locParent = parent;
 	}
 
-	insertNodeAt(loc: InsertLocation, node: Node): void {
-		if (loc.before !== null) {
-			const parent = loc.before._parent;
+	private insertNodeAtLoc(node: Node): void {
+		this.computeInsertLocation();
+		const before = this._locBefore;
+		if (before !== null) {
+			const parent = before._parent;
 			if (parent !== null) {
-				parent._insertBeforeFast(node, loc.before);
+				parent._insertBeforeFast(node, before);
 				return;
 			}
 		}
-		loc.parent._appendChildFast(node);
+		this._locParent._appendChildFast(node);
 	}
 
 	insertText(data: string): void {
 		if (data.length === 0) return;
-		const loc = this.insertionLocation();
-		if (loc.before !== null) {
-			const prev = loc.before._prev;
+		if (!this.fosterParenting && !this.fragment && this.templateModes.length === 0) {
+			const stack = this.stack;
+			const parent: Node = stack.length > 0 ? stack[stack.length - 1] : this.doc;
+			const last = parent._last;
+			if (last !== null && last._nodeType === NODE_TEXT) {
+				(last as Text)._data += data;
+				return;
+			}
+			parent._appendChildFast(new Text(data, this.doc));
+			return;
+		}
+		this.computeInsertLocation();
+		const before = this._locBefore;
+		if (before !== null) {
+			const prev = before._prev;
 			if (prev !== null && prev._nodeType === NODE_TEXT) {
 				(prev as Text)._data += data;
 				return;
 			}
-			const parent = loc.before._parent;
+			const parent = before._parent;
 			if (parent !== null) {
 				const text = new Text(data, this.doc);
-				parent._insertBeforeFast(text, loc.before);
+				parent._insertBeforeFast(text, before);
 				return;
 			}
 		}
-		const parent = loc.parent;
+		const parent = this._locParent;
 		const last = parent._last;
 		if (last !== null && last._nodeType === NODE_TEXT) {
 			(last as Text)._data += data;
@@ -392,8 +446,7 @@ export class HTMLTreeBuilder {
 	}
 
 	insertComment(data: string): void {
-		const comment = new Comment(data, this.doc);
-		this.insertNodeAt(this.insertionLocation(), comment);
+		this.insertNodeAtLoc(new Comment(data, this.doc));
 	}
 
 	insertCommentAt(parent: Node, data: string): void {
@@ -401,8 +454,7 @@ export class HTMLTreeBuilder {
 	}
 
 	insertPI(token: HTMLToken): void {
-		const pi = new ProcessingInstruction(token.target, token.data, this.doc);
-		this.insertNodeAt(this.insertionLocation(), pi);
+		this.insertNodeAtLoc(new ProcessingInstruction(token.target, token.data, this.doc));
 	}
 
 	insertPIAtDocument(token: HTMLToken): void {
@@ -420,7 +472,21 @@ export class HTMLTreeBuilder {
 
 	insertElement(token: HTMLToken, ns: string = HTML_NAMESPACE): Element {
 		const el = this.createElement(token, ns);
-		this.insertNodeAt(this.insertionLocation(), el);
+		if (!this.fosterParenting && !this.fragment && this.templateModes.length === 0) {
+			const stack = this.stack;
+			const parent: Node = stack.length > 0 ? stack[stack.length - 1] : this.doc;
+			parent._appendChildFast(el);
+			stack.push(el);
+			return el;
+		}
+		this.insertNodeAtLoc(el);
+		this.stack.push(el);
+		return el;
+	}
+
+	private insertEmptyElement(localName: string): Element {
+		const el = this.doc._createElementRaw(HTML_NAMESPACE, null, localName);
+		this.insertNodeAtLoc(el);
 		this.stack.push(el);
 		return el;
 	}
@@ -568,15 +634,11 @@ export class HTMLTreeBuilder {
 	}
 
 	private hasInListItemScope(target: string): boolean {
-		const set = new Set<string>(SCOPE_DEFAULT_HTML);
-		set.add("ol");
-		set.add("ul");
-		return this.hasInScopeBySet(target, set);
+		return this.hasInScopeBySet(target, SCOPE_LIST_ITEM_HTML);
 	}
 
 	private hasInTableScope(target: string): boolean {
-		const set = new Set<string>(["html", "table", "template"]);
-		return this.hasInScopeBySet(target, set, false, false);
+		return this.hasInScopeBySet(target, SCOPE_TABLE_HTML, false, false);
 	}
 
 	private hasInSelectScope(target: string): boolean {
@@ -686,7 +748,7 @@ export class HTMLTreeBuilder {
 			const entry = afe[i];
 			if (entry === null) continue;
 			const clone = this.cloneShallow(entry);
-			this.insertNodeAt(this.insertionLocation(), clone);
+			this.insertNodeAtLoc(clone);
 			this.stack.push(clone);
 			afe[i] = clone;
 		}
@@ -815,7 +877,7 @@ export class HTMLTreeBuilder {
 			if (commonAncestor !== null) {
 				this.insertFosterAt(commonAncestor, lastNode);
 			} else {
-				this.insertNodeAt(this.insertionLocation(), lastNode);
+				this.insertNodeAtLoc(lastNode);
 			}
 			const newFe = this.cloneShallow(fe);
 			while (fb._first !== null) {
@@ -1108,13 +1170,16 @@ export class HTMLTreeBuilder {
 		this.mode = M_IN_TABLE_BODY;
 	}
 
-	private mergeAttrsOnto(el: Element, token: HTMLToken): void {
-		const attrs = token.attrs;
-		if (attrs === null) return;
-		for (let i = 0; i < attrs.length; i++) {
-			const a = attrs[i];
-			if (!el._hasAttrNullNS(a.name)) {
-				el._setAttributeFast(null, null, a.name, a.value);
+	private mergeAttrsOnto(el: Element, _token: HTMLToken): void {
+		const tok = this.tokenizer;
+		const count = tok.attrCount;
+		if (count === 0) return;
+		const names = tok.attrNames;
+		const values = tok.attrValues;
+		for (let i = 0; i < count; i++) {
+			const name = names[i];
+			if (!el._hasAttrNullNS(name)) {
+				el._setAttributeFast(null, null, name, values[i]);
 			}
 		}
 	}
@@ -1141,10 +1206,26 @@ export class HTMLTreeBuilder {
 	}
 
 	run(): void {
+		const tok = this.tokenizer;
+		const stack = this.stack;
+		const isFragment = this.fragment;
+		const ctxEl = this.contextElement;
 		while (!this.stopped) {
-			this.tokenizer.foreign = this.hasForeignCurrent();
-			const token = this.tokenizer.nextToken();
-			this.processToken(token);
+			const len = stack.length;
+			let isForeign = false;
+			if (len > 0) {
+				const adj = isFragment && len === 1 && ctxEl !== null ? ctxEl : stack[len - 1];
+				isForeign = adj.namespaceURI !== HTML_NAMESPACE;
+			}
+			tok.foreign = isForeign;
+			const token = tok.nextTokenFast();
+			if (this.stopped) return;
+			if (!isForeign || this.useHTMLRules(token)) {
+				if (this.mode === M_IN_BODY) this.modeInBody(token);
+				else this.processInMode(token);
+			} else {
+				this.processForeign(token);
+			}
 		}
 	}
 
@@ -1233,54 +1314,20 @@ export class HTMLTreeBuilder {
 	}
 
 	private insertHtmlElement(): Element {
-		const token: HTMLToken = {
-			kind: TOKEN_START_TAG,
-			name: "html",
-			data: "",
-			attrs: [],
-			selfClosing: false,
-			publicId: "",
-			systemId: "",
-			forceQuirks: false,
-			target: "",
-		};
-		const el = this.createElement(token, HTML_NAMESPACE);
+		const el = this.doc._createElementRaw(HTML_NAMESPACE, null, "html");
 		this.doc._appendChildFast(el);
 		this.stack.push(el);
 		return el;
 	}
 
 	private insertHeadElement(): Element {
-		const token: HTMLToken = {
-			kind: TOKEN_START_TAG,
-			name: "head",
-			data: "",
-			attrs: [],
-			selfClosing: false,
-			publicId: "",
-			systemId: "",
-			forceQuirks: false,
-			target: "",
-		};
-		const el = this.insertElement(token, HTML_NAMESPACE);
+		const el = this.insertEmptyElement("head");
 		this.headElement = el;
 		return el;
 	}
 
 	private insertBodyElement(): Element {
-		const token: HTMLToken = {
-			kind: TOKEN_START_TAG,
-			name: "body",
-			data: "",
-			attrs: [],
-			selfClosing: false,
-			publicId: "",
-			systemId: "",
-			forceQuirks: false,
-			target: "",
-		};
-		const el = this.insertElement(token, HTML_NAMESPACE);
-		return el;
+		return this.insertEmptyElement("body");
 	}
 
 	private consumeLeadingWhitespace(token: HTMLToken): string {
@@ -1639,7 +1686,9 @@ export class HTMLTreeBuilder {
 		}
 		if (kind === TOKEN_CHARS) {
 			let data = token.data;
-			if (data.indexOf("\u0000") !== -1) data = data.replace(/\u0000/g, "");
+			if (this.tokenizer.tokHasNull && data.indexOf("\u0000") !== -1) {
+				data = data.replace(/\u0000/g, "");
+			}
 			if (data.length === 0) {
 				this.skipNextNewline = false;
 				return;
@@ -1653,8 +1702,8 @@ export class HTMLTreeBuilder {
 				if (data.length === 0) return;
 				token.data = data;
 			}
-			if (!isAllWhitespaceToken(data)) this.framesetOk = false;
-			this.reconstructActiveFormattingElements();
+			if (this.framesetOk && !isAllWhitespaceToken(data)) this.framesetOk = false;
+			if (this.formatting.length > 0) this.reconstructActiveFormattingElements();
 			this.insertText(data);
 			return;
 		}
@@ -1922,12 +1971,14 @@ export class HTMLTreeBuilder {
 			this.insertElement(token, HTML_NAMESPACE);
 			if (this.stack.length > 0) this.stack.pop();
 			let type = "";
-			if (token.attrs !== null) {
-				for (let i = 0; i < token.attrs.length; i++) {
-					if (token.attrs[i].name === "type") {
-						type = asciiLower(token.attrs[i].value);
-						break;
-					}
+			const tok = this.tokenizer;
+			const count = tok.attrCount;
+			const names = tok.attrNames;
+			const values = tok.attrValues;
+			for (let i = 0; i < count; i++) {
+				if (names[i] === "type") {
+					type = asciiLower(values[i]);
+					break;
 				}
 			}
 			if (type !== "hidden") this.framesetOk = false;
@@ -2095,18 +2146,7 @@ export class HTMLTreeBuilder {
 		}
 		if (name === "p") {
 			if (!this.hasInButtonScope("p")) {
-				const token2: HTMLToken = {
-					kind: TOKEN_START_TAG,
-					name: "p",
-					data: "",
-					attrs: [],
-					selfClosing: false,
-					publicId: "",
-					systemId: "",
-					forceQuirks: false,
-			target: "",
-				};
-				this.insertElement(token2, HTML_NAMESPACE);
+				this.insertEmptyElement("p");
 			}
 			this.closePElement();
 			return;
@@ -2323,15 +2363,14 @@ export class HTMLTreeBuilder {
 			}
 			if (name === "input") {
 				let hidden = false;
-				if (token.attrs !== null) {
-					for (let i = 0; i < token.attrs.length; i++) {
-						if (
-							token.attrs[i].name === "type" &&
-							asciiLower(token.attrs[i].value) === "hidden"
-						) {
-							hidden = true;
-							break;
-						}
+				const tok = this.tokenizer;
+				const count = tok.attrCount;
+				const names = tok.attrNames;
+				const values = tok.attrValues;
+				for (let i = 0; i < count; i++) {
+					if (names[i] === "type" && asciiLower(values[i]) === "hidden") {
+						hidden = true;
+						break;
 					}
 				}
 				if (hidden) {
@@ -3117,10 +3156,12 @@ export class HTMLTreeBuilder {
 		this.reprocess(token);
 	}
 
-	private hasBreakoutAttr(token: HTMLToken): boolean {
-		if (token.attrs === null) return false;
-		for (let i = 0; i < token.attrs.length; i++) {
-			const n = token.attrs[i].name;
+	private hasBreakoutAttr(_token: HTMLToken): boolean {
+		const tok = this.tokenizer;
+		const count = tok.attrCount;
+		const names = tok.attrNames;
+		for (let i = 0; i < count; i++) {
+			const n = names[i];
 			if (n === "color" || n === "face" || n === "size") return true;
 		}
 		return false;
@@ -3221,7 +3262,7 @@ export class HTMLTreeBuilder {
 
 export function parseHTML(html: string): Document {
 	let input = String(html);
-	input = input.replace(/\r\n?/g, "\n");
+	if (input.indexOf("\r") !== -1) input = input.replace(/\r\n?/g, "\n");
 	const doc = new Document();
 	doc._isHTML = true;
 	doc.contentType = "text/html";
@@ -3237,7 +3278,7 @@ export function parseHTMLFragment(
 	contextElement: Element,
 ): DocumentFragment {
 	let input = String(html);
-	input = input.replace(/\r\n?/g, "\n");
+	if (input.indexOf("\r") !== -1) input = input.replace(/\r\n?/g, "\n");
 	let doc = contextElement._ownerDocument;
 	if (doc === null) {
 		doc = new Document();

@@ -5,6 +5,31 @@ import { NODE_ATTRIBUTE } from "./constants.ts";
 import type { Document } from "./document.ts";
 import type { Element } from "./element.ts";
 
+export class AttrEntry {
+	namespaceURI: string | null;
+	prefix: string | null;
+	localName: string;
+	/** @internal */
+	_name: string;
+	/** @internal */
+	_value: string;
+	/** @internal */
+	_node: Attr | null = null;
+
+	constructor(
+		namespaceURI: string | null,
+		prefix: string | null,
+		localName: string,
+		value: string,
+	) {
+		this.namespaceURI = namespaceURI;
+		this.prefix = prefix;
+		this.localName = localName;
+		this._name = prefix !== null ? prefix + ":" + localName : localName;
+		this._value = value;
+	}
+}
+
 export class Attr extends Node {
 	namespaceURI: string | null;
 	prefix: string | null;
@@ -15,6 +40,8 @@ export class Attr extends Node {
 	_value: string;
 	/** @internal */
 	_ownerElement: Element | null = null;
+	/** @internal */
+	_entry: AttrEntry | null = null;
 
 	constructor(
 		namespaceURI: string | null,
@@ -47,6 +74,9 @@ export class Attr extends Node {
 		const str = String(v);
 		if (this._value === str) return;
 		this._value = str;
+		if (this._entry !== null) {
+			this._entry._value = str;
+		}
 		if (this._ownerElement !== null) {
 			this._ownerElement._onAttributeChanged(this, str);
 		}

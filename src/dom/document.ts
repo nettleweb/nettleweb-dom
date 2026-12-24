@@ -202,6 +202,36 @@ export class Document extends Node {
 	_classVersion: number = 0;
 	/** @internal */
 	_attrVersion: number = 0;
+	/** @internal Lazy document indices (zero parse overhead; invalidated by version counters). */
+	_idIndex: Map<string, Element> | null = null;
+	/** @internal */
+	_idIndexTreeVer: number = -1;
+	/** @internal */
+	_idIndexAttrVer: number = -1;
+	/** @internal */
+	_htmlTagIndex: Map<string, Element[]> | null = null;
+	/** @internal */
+	_foreignTagSet: Set<string> | null = null;
+	/** @internal */
+	_tagIndexTreeVer: number = -1;
+	/** @internal */
+	_classIndex: Map<string, Element[]> | null = null;
+	/** @internal */
+	_classIndexTreeVer: number = -1;
+	/** @internal */
+	_classIndexClassVer: number = -1;
+	/** @internal */
+	_tagCols: Map<string, HTMLCollection<Element>> | null = null;
+	/** @internal */
+	_classCols: Map<string, HTMLCollection<Element>> | null = null;
+	/** @internal */
+	_formsCol: HTMLCollection<Element> | null = null;
+	/** @internal */
+	_imagesCol: HTMLCollection<Element> | null = null;
+	/** @internal */
+	_scriptsCol: HTMLCollection<Element> | null = null;
+	/** @internal */
+	_linksCol: HTMLCollection<Element> | null = null;
 	/** @internal */
 	_implementation: DOMImplementation | null = null;
 	/** @internal */
@@ -451,22 +481,26 @@ export class Document extends Node {
 	}
 
 	get forms(): HTMLCollection<Element> {
-		return this._getHTMLTagCollection("form");
+		if (this._formsCol === null) this._formsCol = this._getHTMLTagCollection("form");
+		return this._formsCol;
 	}
 
 	get images(): HTMLCollection<Element> {
-		return this._getHTMLTagCollection("img");
+		if (this._imagesCol === null) this._imagesCol = this._getHTMLTagCollection("img");
+		return this._imagesCol;
 	}
 
 	get scripts(): HTMLCollection<Element> {
-		return this._getHTMLTagCollection("script");
+		if (this._scriptsCol === null) this._scriptsCol = this._getHTMLTagCollection("script");
+		return this._scriptsCol;
 	}
 
 	get links(): HTMLCollection<Element> {
+		if (this._linksCol !== null) return this._linksCol;
 		let cache: Element[] | null = null;
 		let cacheTreeVer = -1;
 		let cacheAttrVer = -1;
-		return new HTMLCollection(() => {
+		this._linksCol = new HTMLCollection(() => {
 			if (
 				cache !== null &&
 				cacheTreeVer === this._treeVersion &&
@@ -502,6 +536,7 @@ export class Document extends Node {
 			cacheAttrVer = this._attrVersion;
 			return out;
 		});
+		return this._linksCol;
 	}
 
 	private _getHTMLTagCollection(localName: string): HTMLCollection<Element> {
@@ -511,32 +546,141 @@ export class Document extends Node {
 			if (cache !== null && cacheVersion === this._treeVersion) {
 				return cache;
 			}
-			const out: Element[] = [];
-			let cur: Node | null = this._first;
-			while (cur !== null) {
-				if (cur._nodeType === NODE_ELEMENT) {
-					const el = cur as Element;
-					if (
-						el.namespaceURI === HTML_NAMESPACE &&
-						el.localName === localName
-					) {
-						out.push(el);
-					}
-					if (el._first !== null) {
-						cur = el._first;
-						continue;
-					}
-				}
-				while (cur !== null && cur !== this && cur._next === null) {
-					cur = cur._parent;
-				}
-				if (cur === null || cur === this) break;
-				cur = cur._next;
-			}
-			cache = out;
+			const list = this._getHTMLElementsByTagIndexed(localName);
+			cache = list !== null ? list : [];
 			cacheVersion = this._treeVersion;
-			return out;
+			return cache;
 		});
+	}
+
+	/** @internal Build/retrieve lazy id index (exact case, first element in tree order). */
+	_ensureIdIndex(): Map<string, Element> {
+		if (
+			this._idIndex !== null &&
+			this._idIndexTreeVer === this._treeVersion &&
+			this._idIndexAttrVer === this._attrVersion
+		) {
+			return this._idIndex;
+		}
+		const map = new Map<string, Element>();
+		let cur: Node | null = this._first;
+		while (cur !== null) {
+			if (cur._nodeType === NODE_ELEMENT) {
+				const el = cur as Element;
+				const id = el._id;
+				if (id !== "" && !map.has(id)) {
+					map.set(id, el);
+				}
+				if (el._first !== null) {
+					cur = el._first;
+					continue;
+				}
+			}
+			while (cur !== null && cur !== this && cur._next === null) {
+				cur = cur._parent;
+			}
+			if (cur === null || cur === this) break;
+			cur = cur._next;
+		}
+		this._idIndex = map;
+		this._idIndexTreeVer = this._treeVersion;
+		this._idIndexAttrVer = this._attrVersion;
+		return map;
+	}
+
+	/** @internal Build/retrieve lazy HTML tag index in tree order. */
+	_ensureTagIndex(): Map<string, Element[]> {
+		if (this._htmlTagIndex !== null && this._tagIndexTreeVer === this._treeVersion) {
+			return this._htmlTagIndex;
+		}
+		const map = new Map<string, Element[]>();
+		let foreign: Set<string> | null = null;
+		let cur: Node | null = this._first;
+		while (cur !== null) {
+			if (cur._nodeType === NODE_ELEMENT) {
+				const el = cur as Element;
+				if (el.namespaceURI === HTML_NAMESPACE) {
+					const key = el.prefix !== null ? el.prefix + ":" + el.localName : el.localName;
+					let bucket = map.get(key);
+					if (bucket === undefined) {
+						bucket = [el];
+						map.set(key, bucket);
+					} else {
+						bucket.push(el);
+					}
+				} else {
+					const fq = el.prefix !== null ? el.prefix + ":" + el.localName : el.localName;
+					if (foreign === null) foreign = new Set();
+					foreign.add(fq);
+				}
+				if (el._first !== null) {
+					cur = el._first;
+					continue;
+				}
+			}
+			while (cur !== null && cur !== this && cur._next === null) {
+				cur = cur._parent;
+			}
+			if (cur === null || cur === this) break;
+			cur = cur._next;
+		}
+		this._htmlTagIndex = map;
+		this._foreignTagSet = foreign;
+		this._tagIndexTreeVer = this._treeVersion;
+		return map;
+	}
+
+	/** @internal Get HTML elements by lowercase tag name (returns null if none). */
+	_getHTMLElementsByTagIndexed(tagLower: string): Element[] | null {
+		const map = this._ensureTagIndex();
+		return map.get(tagLower) ?? null;
+	}
+
+	/** @internal Returns true if any non-HTML element has the given qualifiedName. */
+	_hasForeignTag(qName: string): boolean {
+		this._ensureTagIndex();
+		return this._foreignTagSet !== null && this._foreignTagSet.has(qName);
+	}
+
+	/** @internal Build/retrieve lazy class index in tree order (case-sensitive, non-quirks). */
+	_ensureClassIndex(): Map<string, Element[]> {
+		if (
+			this._classIndex !== null &&
+			this._classIndexTreeVer === this._treeVersion &&
+			this._classIndexClassVer === this._classVersion
+		) {
+			return this._classIndex;
+		}
+		const map = new Map<string, Element[]>();
+		let cur: Node | null = this._first;
+		while (cur !== null) {
+			if (cur._nodeType === NODE_ELEMENT) {
+				const el = cur as Element;
+				const classes = el._getClasses();
+				for (let i = 0; i < classes.length; i++) {
+					const cls = classes[i];
+					let bucket = map.get(cls);
+					if (bucket === undefined) {
+						map.set(cls, [el]);
+					} else if (bucket[bucket.length - 1] !== el) {
+						bucket.push(el);
+					}
+				}
+				if (el._first !== null) {
+					cur = el._first;
+					continue;
+				}
+			}
+			while (cur !== null && cur !== this && cur._next === null) {
+				cur = cur._parent;
+			}
+			if (cur === null || cur === this) break;
+			cur = cur._next;
+		}
+		this._classIndex = map;
+		this._classIndexTreeVer = this._treeVersion;
+		this._classIndexClassVer = this._classVersion;
+		return map;
 	}
 
 	/**
@@ -722,11 +866,18 @@ export class Document extends Node {
 
 	getElementById(elementId: string): Element | null {
 		if (!elementId) return null;
-		return findElementById(this, elementId);
+		return this._ensureIdIndex().get(String(elementId)) ?? null;
 	}
 
 	getElementsByTagName(qualifiedName: string): HTMLCollection<Element> {
-		return createElementsByTagNameCollection(this, qualifiedName);
+		const key = String(qualifiedName);
+		if (this._tagCols === null) this._tagCols = new Map();
+		let col = this._tagCols.get(key);
+		if (col === undefined) {
+			col = createElementsByTagNameCollection(this, key);
+			this._tagCols.set(key, col);
+		}
+		return col;
 	}
 
 	getElementsByTagNameNS(
@@ -737,7 +888,14 @@ export class Document extends Node {
 	}
 
 	getElementsByClassName(classNames: string): HTMLCollection<Element> {
-		return createElementsByClassNameCollection(this, classNames);
+		const key = String(classNames);
+		if (this._classCols === null) this._classCols = new Map();
+		let col = this._classCols.get(key);
+		if (col === undefined) {
+			col = createElementsByClassNameCollection(this, key);
+			this._classCols.set(key, col);
+		}
+		return col;
 	}
 
 	querySelector(selectors: string): Element | null {
