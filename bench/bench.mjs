@@ -2,9 +2,10 @@ import { performance } from "node:perf_hooks";
 import { createRequire } from "node:module";
 import { JSDOM } from "jsdom";
 import { parseHTML as linkedomParseHTML } from "linkedom";
-import * as nettle from "../dist/index.js";
 
 const require = createRequire(import.meta.url);
+const nettle = require("..");
+
 const jsdomVersion = require("./node_modules/jsdom/package.json").version;
 const linkedomVersion = require("./node_modules/linkedom/package.json").version;
 const nettleVersion = require("../package.json").version;
@@ -469,14 +470,14 @@ console.log(`Runtime: ${runtime}`);
 console.log(`Versions: @nettleweb/dom ${nettleVersion} | linkedom ${linkedomVersion} | jsdom ${jsdomVersion}`);
 console.log("");
 
-const header = [
+const header = "| " + [
 	"Benchmark".padEnd(40),
 	"@nettleweb/dom".padStart(14),
 	"linkedom".padStart(12),
 	"jsdom".padStart(12),
 	"vs linkedom".padStart(12),
 	"vs jsdom".padStart(12),
-].join(" | ");
+].join(" | ") + " |";
 console.log(header);
 console.log("-".repeat(header.length));
 
@@ -494,16 +495,14 @@ for (const suite of suites) {
 	const j = row["jsdom"];
 	const vsL = l !== null ? `${(n / l).toFixed(2)}x` : "n/a";
 	const vsJ = j !== null ? `${(n / j).toFixed(2)}x` : "n/a";
-	console.log(
-		[
-			suite.name.padEnd(40),
-			fmtOps(n).padStart(14),
-			(l !== null ? fmtOps(l) : "n/a").padStart(12),
-			(j !== null ? fmtOps(j) : "n/a").padStart(12),
-			vsL.padStart(12),
-			vsJ.padStart(12),
-		].join(" | "),
-	);
+	console.log("| " + [
+		suite.name.padEnd(40),
+		fmtOps(n).padStart(14),
+		(l !== null ? fmtOps(l) : "n/a").padStart(12),
+		(j !== null ? fmtOps(j) : "n/a").padStart(12),
+		vsL.padStart(12),
+		vsJ.padStart(12),
+	].join(" | ") + " |");
 }
 
 console.log(`\n(sink=${sink})`);
