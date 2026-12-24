@@ -42,14 +42,11 @@
 		"type": "git",
 		"url": "git+https://github.com/nettleweb/nettleweb-dom.git"
 	},
-	"scripts": {
-		"build": "tsc -p tsconfig.build.json",
-		"typecheck": "tsc -p tsconfig.json --noEmit",
-		"test": "node --test tests/*.test.ts",
-		"bench": "node benchmarks/bench.ts"
-	},
 	"devDependencies": {
 		"@types/node": "^26.6.12",
 		"typescript": "^7.1.2"
+	},
+	"scripts": {
+		"build": "./scripts/build.sh"
 	}
 }
