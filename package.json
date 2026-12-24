@@ -1,0 +1,55 @@
+{
+	"name": "@nettleweb/dom",
+	"author": "NettleWeb Development Team <support@nettleweb.com> (https://nettleweb.com/)",
+	"license": "MIT",
+	"version": "0.1.0",
+	"homepage": "https://github.com/nettleweb/nettleweb-dom",
+	"description": "High-performance, standards-compliant, zero-dependency DOM, HTML5, XML, SVG, and CSSOM parser for any JavaScript environment.",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"files": [
+		"/dist/",
+		"/types/"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"bugs": {
+		"url": "https://github.com/nettleweb/nettleweb-dom/issues",
+		"email": "support@nettleweb.com"
+	},
+	"engines": {
+		"node": ">=18.17.1",
+		"vscode": "^1.22.0"
+	},
+	"keywords": [
+		"dom",
+		"domparser",
+		"html5",
+		"xml",
+		"svg",
+		"cssom",
+		"parser",
+		"whatwg",
+		"zero-dependency",
+		"typescript"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/nettleweb/nettleweb-dom.git"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"test": "node --test tests/*.test.ts",
+		"bench": "node benchmarks/bench.ts"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.12",
+		"typescript": "^7.1.2"
+	}
+}
