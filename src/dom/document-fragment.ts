@@ -1,6 +1,7 @@
 // Standard WHATWG DOM DocumentFragment and ShadowRoot implementations.
 
 import { Node } from "./node.ts";
+import { DOMException } from "./exceptions.ts";
 import {
 	NODE_CDATA_SECTION,
 	NODE_DOCUMENT_FRAGMENT,
@@ -11,13 +12,32 @@ import { HTMLCollection, createStaticNodeList } from "./collections.ts";
 import type { NodeList } from "./collections.ts";
 import { convertNodeOrText } from "./character-data.ts";
 import type { Text } from "./character-data.ts";
+import type { Event, EventTarget } from "./events.ts";
 import type { Document } from "./document.ts";
 import type { Element } from "./element.ts";
 import { hooks } from "../internal/hooks.ts";
 
+export function convertNodesToNode(
+	nodes: (Node | string)[],
+	ownerDocument: Document | null,
+): Node {
+	if (nodes.length === 1) {
+		return convertNodeOrText(nodes[0], ownerDocument);
+	}
+	const frag = new DocumentFragment(ownerDocument);
+	for (let i = 0; i < nodes.length; i++) {
+		frag.appendChild(convertNodeOrText(nodes[i], ownerDocument));
+	}
+	return frag;
+}
+
 export class DocumentFragment extends Node {
 	/** @internal */
 	_childrenCol: HTMLCollection<Element> | null = null;
+	/** @internal */
+	_childrenCache: Element[] | null = null;
+	/** @internal */
+	_childrenCacheVersion: number = -1;
 
 	constructor(ownerDocument: Document | null = null) {
 		super(NODE_DOCUMENT_FRAGMENT, ownerDocument);
@@ -29,15 +49,20 @@ export class DocumentFragment extends Node {
 
 	override get textContent(): string {
 		let out = "";
-		let c = this._first;
-		while (c !== null) {
-			const nt = c._nodeType;
+		let cur: Node | null = this._first;
+		while (cur !== null) {
+			const nt = cur._nodeType;
 			if (nt === NODE_TEXT || nt === NODE_CDATA_SECTION) {
-				out += (c as unknown as Text)._data;
-			} else if (nt === NODE_ELEMENT) {
-				out += c.textContent ?? "";
+				out += (cur as unknown as Text)._data;
+			} else if (nt === NODE_ELEMENT && cur._first !== null) {
+				cur = cur._first;
+				continue;
 			}
-			c = c._next;
+			while (cur !== null && cur !== this && cur._next === null) {
+				cur = cur._parent;
+			}
+			if (cur === null || cur === this) break;
+			cur = cur._next;
 		}
 		return out;
 	}
@@ -57,12 +82,20 @@ export class DocumentFragment extends Node {
 	get children(): HTMLCollection<Element> {
 		if (this._childrenCol === null) {
 			this._childrenCol = new HTMLCollection(() => {
+				if (
+					this._childrenCache !== null &&
+					this._childrenCacheVersion === this._childVersion
+				) {
+					return this._childrenCache;
+				}
 				const out: Element[] = [];
 				let c = this._first;
 				while (c !== null) {
 					if (c._nodeType === NODE_ELEMENT) out.push(c as unknown as Element);
 					c = c._next;
 				}
+				this._childrenCache = out;
+				this._childrenCacheVersion = this._childVersion;
 				return out;
 			});
 		}
@@ -103,29 +136,23 @@ export class DocumentFragment extends Node {
 	}
 
 	prepend(...nodes: (Node | string)[]): void {
-		const first = this._first;
-		for (let i = 0; i < nodes.length; i++) {
-			this.insertBefore(
-				convertNodeOrText(nodes[i], this._ownerDocument),
-				first,
-			);
-		}
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		this.insertBefore(node, this._first);
 	}
 
 	append(...nodes: (Node | string)[]): void {
-		for (let i = 0; i < nodes.length; i++) {
-			this.appendChild(convertNodeOrText(nodes[i], this._ownerDocument));
-		}
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		this.appendChild(node);
 	}
 
 	replaceChildren(...nodes: (Node | string)[]): void {
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		this._ensurePreInsertionValidity(node, null, null, true);
 		while (this._first !== null) {
 			this._removeChildFast(this._first);
 		}
 		this._invalidateChildren();
-		for (let i = 0; i < nodes.length; i++) {
-			this.appendChild(convertNodeOrText(nodes[i], this._ownerDocument));
-		}
+		this._insertValidated(node, null);
 	}
 
 	querySelector(selectors: string): Element | null {
@@ -158,18 +185,41 @@ export class ShadowRoot extends DocumentFragment {
 	readonly host: Element;
 	readonly delegatesFocus: boolean;
 	readonly slotAssignment: "named" | "manual";
+	readonly serializable: boolean;
+	readonly clonable: boolean;
 
 	constructor(
 		host: Element,
 		mode: ShadowRootMode,
 		delegatesFocus: boolean = false,
 		slotAssignment: "named" | "manual" = "named",
+		serializable: boolean = false,
+		clonable: boolean = false,
 	) {
 		super(host._ownerDocument);
 		this.host = host;
 		this.mode = mode;
 		this.delegatesFocus = delegatesFocus;
 		this.slotAssignment = slotAssignment;
+		this.serializable = serializable;
+		this.clonable = clonable;
+	}
+
+	override _getEventParent(event?: Event): EventTarget | null {
+		if (event !== undefined && !event.composed && event._path.length > 0) {
+			const first = event._path[0] as unknown as Node;
+			if (first._nodeType !== undefined && first.getRootNode() === this) {
+				return null;
+			}
+		}
+		return this.host;
+	}
+
+	override cloneNode(_deep?: boolean): DocumentFragment {
+		throw new DOMException(
+			"Shadow root nodes are not clonable.",
+			"NotSupportedError",
+		);
 	}
 
 	get innerHTML(): string {
@@ -191,6 +241,9 @@ export class ShadowRoot extends DocumentFragment {
 		while (c !== null) {
 			const next = c._next;
 			frag._removeChildFast(c);
+			if (this._ownerDocument !== null && c._ownerDocument !== this._ownerDocument) {
+				c._adoptInto(this._ownerDocument);
+			}
 			this._appendChildFast(c);
 			c = next;
 		}

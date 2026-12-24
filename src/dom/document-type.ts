@@ -1,8 +1,8 @@
 // Standard WHATWG DOM DocumentType implementation.
 
-import { Node } from "./node.ts";
+import { Node, findViableNextSibling, findViablePreviousSibling } from "./node.ts";
 import { NODE_DOCUMENT_TYPE } from "./constants.ts";
-import { convertNodeOrText } from "./character-data.ts";
+import { convertNodesToNode } from "./document-fragment.ts";
 import type { Document } from "./document.ts";
 
 export class DocumentType extends Node {
@@ -29,27 +29,29 @@ export class DocumentType extends Node {
 	before(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(convertNodeOrText(nodes[i], this._ownerDocument), this);
-		}
+		const viablePrev = findViablePreviousSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		const ref = viablePrev === null ? parent._first : viablePrev._next;
+		parent.insertBefore(node, ref);
 	}
 
 	after(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		const ref = this._next;
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(convertNodeOrText(nodes[i], this._ownerDocument), ref);
-		}
+		const viableNext = findViableNextSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		parent.insertBefore(node, viableNext);
 	}
 
 	replaceWith(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		const ref = this._next;
-		parent.removeChild(this);
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(convertNodeOrText(nodes[i], this._ownerDocument), ref);
+		const viableNext = findViableNextSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		if (this._parent === parent) {
+			parent.replaceChild(node, this);
+		} else {
+			parent.insertBefore(node, viableNext);
 		}
 	}
 

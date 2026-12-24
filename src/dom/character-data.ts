@@ -1,6 +1,6 @@
 // Standard WHATWG DOM CharacterData, Text, CDATASection, Comment, ProcessingInstruction.
 
-import { Node } from "./node.ts";
+import { Node, findViableNextSibling, findViablePreviousSibling } from "./node.ts";
 import { DOMException } from "./exceptions.ts";
 import {
 	NODE_CDATA_SECTION,
@@ -9,6 +9,7 @@ import {
 	NODE_PROCESSING_INSTRUCTION,
 	NODE_TEXT,
 } from "./constants.ts";
+import { convertNodesToNode } from "./document-fragment.ts";
 import type { Document } from "./document.ts";
 import type { Element } from "./element.ts";
 
@@ -106,27 +107,29 @@ export abstract class CharacterData extends Node {
 	before(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(convertNodeOrText(nodes[i], this._ownerDocument), this);
-		}
+		const viablePrev = findViablePreviousSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		const ref = viablePrev === null ? parent._first : viablePrev._next;
+		parent.insertBefore(node, ref);
 	}
 
 	after(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		const ref = this._next;
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(convertNodeOrText(nodes[i], this._ownerDocument), ref);
-		}
+		const viableNext = findViableNextSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		parent.insertBefore(node, viableNext);
 	}
 
 	replaceWith(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		const ref = this._next;
-		parent.removeChild(this);
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(convertNodeOrText(nodes[i], this._ownerDocument), ref);
+		const viableNext = findViableNextSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		if (this._parent === parent) {
+			parent.replaceChild(node, this);
+		} else {
+			parent.insertBefore(node, viableNext);
 		}
 	}
 

@@ -9,6 +9,7 @@ import type { Element } from "./element.ts";
 import type { Attr } from "./attr.ts";
 import type { CSSStyleSheet } from "../css/rules.ts";
 import { DOMException } from "./exceptions.ts";
+import { HTML_NAMESPACE } from "./constants.ts";
 import { isAsciiWhitespace } from "../internal/char.ts";
 
 function isArrayIndex(prop: PropertyKey): number {
@@ -139,15 +140,18 @@ export class HTMLCollection<T extends Element = Element>
 	}
 
 	namedItem(name: string): T | null {
-		if (!name) return null;
+		const key = String(name);
+		if (key.length === 0) return null;
 		const items = this._getItems();
 		for (let i = 0; i < items.length; i++) {
 			const el = items[i];
-			if (el.getAttribute("id") === name) return el;
-		}
-		for (let i = 0; i < items.length; i++) {
-			const el = items[i];
-			if (el.getAttribute("name") === name) return el;
+			if (
+				el._id === key ||
+				(el.namespaceURI === HTML_NAMESPACE &&
+					el._getAttrValueExact("name") === key)
+			) {
+				return el;
+			}
 		}
 		return null;
 	}
@@ -296,79 +300,97 @@ export class DOMTokenList implements Iterable<string> {
 	}
 
 	contains(token: string): boolean {
-		return this._tokens().indexOf(token) !== -1;
+		return this._tokens().indexOf(String(token)) !== -1;
+	}
+
+	private _update(tokens: string[]): void {
+		if (tokens.length === 0 && this._owner.getAttribute(this._attrName) === null) {
+			return;
+		}
+		this._commit(tokens);
 	}
 
 	add(...tokens: string[]): void {
-		for (let i = 0; i < tokens.length; i++) {
-			validateToken(tokens[i]);
+		const len = tokens.length;
+		const strs = new Array<string>(len);
+		for (let i = 0; i < len; i++) {
+			const s = String(tokens[i]);
+			validateToken(s);
+			strs[i] = s;
 		}
 		const list = this._tokens();
-		let changed = false;
-		for (let i = 0; i < tokens.length; i++) {
-			const t = tokens[i];
+		for (let i = 0; i < len; i++) {
+			const t = strs[i];
 			if (list.indexOf(t) === -1) {
 				list.push(t);
-				changed = true;
 			}
 		}
-		if (changed || this._owner.getAttribute(this._attrName) === null) {
-			this._commit(list);
-		}
+		this._update(list);
 	}
 
 	remove(...tokens: string[]): void {
-		for (let i = 0; i < tokens.length; i++) {
-			validateToken(tokens[i]);
+		const len = tokens.length;
+		const strs = new Array<string>(len);
+		for (let i = 0; i < len; i++) {
+			const s = String(tokens[i]);
+			validateToken(s);
+			strs[i] = s;
 		}
 		const list = this._tokens();
-		let changed = false;
-		for (let i = 0; i < tokens.length; i++) {
-			const idx = list.indexOf(tokens[i]);
+		for (let i = 0; i < len; i++) {
+			const idx = list.indexOf(strs[i]);
 			if (idx !== -1) {
 				list.splice(idx, 1);
-				changed = true;
 			}
 		}
-		if (changed) {
-			this._commit(list);
-		}
+		this._update(list);
 	}
 
 	toggle(token: string, force?: boolean): boolean {
-		validateToken(token);
+		const t = String(token);
+		validateToken(t);
 		const list = this._tokens();
-		const idx = list.indexOf(token);
+		const idx = list.indexOf(t);
+		const hasForce = force !== undefined;
+		const forceBool = Boolean(force);
 		if (idx !== -1) {
-			if (force === true) return true;
-			list.splice(idx, 1);
-			this._commit(list);
-			return false;
+			if (!hasForce || !forceBool) {
+				list.splice(idx, 1);
+				this._update(list);
+				return false;
+			}
+			return true;
 		}
-		if (force === false) return false;
-		list.push(token);
-		this._commit(list);
-		return true;
+		if (!hasForce || forceBool) {
+			list.push(t);
+			this._update(list);
+			return true;
+		}
+		return false;
 	}
 
 	replace(oldToken: string, newToken: string): boolean {
-		validateToken(oldToken);
-		validateToken(newToken);
+		const oldStr = String(oldToken);
+		const newStr = String(newToken);
+		validateToken(oldStr);
+		validateToken(newStr);
 		const list = this._tokens();
-		const idx = list.indexOf(oldToken);
+		const idx = list.indexOf(oldStr);
 		if (idx === -1) return false;
-		const newIdx = list.indexOf(newToken);
+		const newIdx = list.indexOf(newStr);
 		if (newIdx !== -1 && newIdx !== idx) {
 			list.splice(idx, 1);
 		} else {
-			list[idx] = newToken;
+			list[idx] = newStr;
 		}
-		this._commit(list);
+		this._update(list);
 		return true;
 	}
 
 	supports(_token: string): boolean {
-		return false;
+		throw new TypeError(
+			`The '${this._attrName}' attribute has no supported tokens defined.`,
+		);
 	}
 
 	forEach(

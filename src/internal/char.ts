@@ -273,3 +273,164 @@ export function isXmlChar(cp: number): boolean {
 		(cp >= 0x10000 && cp <= 0x10ffff)
 	);
 }
+
+/**
+ * Validate a namespace prefix per WHATWG DOM Living Standard.
+ * Length >= 1 and contains no ASCII whitespace, NUL, '/', or '>'.
+ */
+export function isValidNamespacePrefix(name: string): boolean {
+	const len = name.length;
+	if (len === 0) return false;
+	for (let i = 0; i < len; i++) {
+		const cc = name.charCodeAt(i);
+		if (
+			cc === 0 ||
+			cc === CC_SLASH ||
+			cc === CC_GT ||
+			isAsciiWhitespace(cc)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Validate an attribute local name per WHATWG DOM Living Standard.
+ * Length >= 1 and contains no ASCII whitespace, NUL, '/', '=', or '>'.
+ */
+export function isValidAttributeLocalName(name: string): boolean {
+	const len = name.length;
+	if (len === 0) return false;
+	for (let i = 0; i < len; i++) {
+		const cc = name.charCodeAt(i);
+		if (
+			cc === 0 ||
+			cc === CC_SLASH ||
+			cc === CC_EQ ||
+			cc === CC_GT ||
+			isAsciiWhitespace(cc)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Validate an element local name per WHATWG DOM Living Standard:
+ * /^(?:[A-Za-z][^\0\t\n\f\r\u0020/>]*|[:_\u0080-\u{10FFFF}][A-Za-z0-9-.:_\u0080-\u{10FFFF}]*)$/u
+ */
+export function isValidElementLocalName(name: string): boolean {
+	const len = name.length;
+	if (len === 0) return false;
+	const c0 = name.codePointAt(0)!;
+	if (isAsciiAlpha(c0)) {
+		for (let i = 1; i < len; i++) {
+			const cc = name.charCodeAt(i);
+			if (
+				cc === 0 ||
+				cc === CC_SLASH ||
+				cc === CC_GT ||
+				isAsciiWhitespace(cc)
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (c0 !== CC_COLON && c0 !== CC_UNDER && c0 < 0x80) {
+		return false;
+	}
+	let i = c0 > 0xffff ? 2 : 1;
+	while (i < len) {
+		const cp = name.codePointAt(i)!;
+		if (
+			cp < 0x80 &&
+			!isAsciiAlnum(cp) &&
+			cp !== CC_DASH &&
+			cp !== CC_DOT &&
+			cp !== CC_COLON &&
+			cp !== CC_UNDER
+		) {
+			return false;
+		}
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return true;
+}
+
+/**
+ * Validate a doctype name per WHATWG DOM Living Standard.
+ * Empty string is valid. Must not contain ASCII whitespace, NUL, or '>'.
+ */
+export function isValidDoctypeName(name: string): boolean {
+	const len = name.length;
+	for (let i = 0; i < len; i++) {
+		const cc = name.charCodeAt(i);
+		if (cc === 0 || cc === CC_GT || isAsciiWhitespace(cc)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Validate a custom element name (per HTML Living Standard) for shadow host checks.
+ * Returns true for ASCII lowercase start + hyphen + allowed PCENChar sequence.
+ */
+export function isValidCustomElementName(name: string): boolean {
+	const len = name.length;
+	if (len < 2) return false;
+	const c0 = name.charCodeAt(0);
+	if (c0 < CC_a || c0 > CC_z) return false;
+	let hasDash = false;
+	for (let i = 1; i < len; i++) {
+		const cc = name.charCodeAt(i);
+		if (cc === CC_DASH) {
+			hasDash = true;
+			continue;
+		}
+		if (
+			cc === CC_DOT ||
+			cc === CC_UNDER ||
+			(cc >= CC_0 && cc <= CC_9) ||
+			(cc >= CC_a && cc <= CC_z) ||
+			cc === 0xb7 ||
+			(cc >= 0xc0 && cc <= 0xd6) ||
+			(cc >= 0xd8 && cc <= 0xf6) ||
+			(cc >= 0xf8 && cc <= 0x37d) ||
+			(cc >= 0x37f && cc <= 0x1fff) ||
+			(cc >= 0x200c && cc <= 0x200d) ||
+			(cc >= 0x203f && cc <= 0x2040) ||
+			(cc >= 0x2070 && cc <= 0x218f) ||
+			(cc >= 0x2c00 && cc <= 0x2fef) ||
+			(cc >= 0x3001 && cc <= 0xd7ff) ||
+			(cc >= 0xf900 && cc <= 0xfdcf) ||
+			(cc >= 0xfdf0 && cc <= 0xfffd)
+		) {
+			continue;
+		}
+		if (cc >= 0xd800 && cc <= 0xdbff && i + 1 < len) {
+			const cp = name.codePointAt(i)!;
+			if (cp >= 0x10000 && cp <= 0xeffff) {
+				i++;
+				continue;
+			}
+		}
+		return false;
+	}
+	if (!hasDash) return false;
+	switch (name) {
+		case "annotation-xml":
+		case "color-profile":
+		case "font-face":
+		case "font-face-src":
+		case "font-face-uri":
+		case "font-face-format":
+		case "font-face-name":
+		case "missing-glyph":
+			return false;
+	}
+	return true;
+}

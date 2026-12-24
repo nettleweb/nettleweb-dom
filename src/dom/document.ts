@@ -1,6 +1,6 @@
 // Standard WHATWG DOM Document, XMLDocument, and DOMImplementation implementations.
 
-import { Node } from "./node.ts";
+import { Node, validateAndExtract } from "./node.ts";
 import { Attr } from "./attr.ts";
 import { DOMException } from "./exceptions.ts";
 import {
@@ -8,10 +8,14 @@ import {
 	Comment,
 	ProcessingInstruction,
 	Text,
-	convertNodeOrText,
 } from "./character-data.ts";
 import { DocumentType } from "./document-type.ts";
-import { DocumentFragment, findElementById } from "./document-fragment.ts";
+import {
+	DocumentFragment,
+	ShadowRoot,
+	convertNodesToNode,
+	findElementById,
+} from "./document-fragment.ts";
 import {
 	Element,
 	createElementsByClassNameCollection,
@@ -42,13 +46,13 @@ import {
 	NODE_ELEMENT,
 	SHOW_ALL,
 	SVG_NAMESPACE,
-	XMLNS_NAMESPACE,
-	XML_NAMESPACE,
 } from "./constants.ts";
 import {
 	asciiLower,
 	collapseAsciiWhitespace,
-	isValidQName,
+	isValidAttributeLocalName,
+	isValidDoctypeName,
+	isValidElementLocalName,
 	isValidXmlName,
 } from "../internal/char.ts";
 import { hooks } from "../internal/hooks.ts";
@@ -74,9 +78,9 @@ export class DOMImplementation {
 		systemId: string,
 	): DocumentType {
 		const qName = String(qualifiedName);
-		if (!isValidQName(qName)) {
+		if (!isValidDoctypeName(qName)) {
 			throw new DOMException(
-				`'${qName}' is not a valid qualified name.`,
+				`'${qName}' is not a valid doctype name.`,
 				"InvalidCharacterError",
 			);
 		}
@@ -195,9 +199,17 @@ export class Document extends Node {
 	/** @internal */
 	_treeVersion: number = 0;
 	/** @internal */
+	_classVersion: number = 0;
+	/** @internal */
+	_attrVersion: number = 0;
+	/** @internal */
 	_implementation: DOMImplementation | null = null;
 	/** @internal */
 	_childrenCol: HTMLCollection<Element> | null = null;
+	/** @internal */
+	_childrenCache: Element[] | null = null;
+	/** @internal */
+	_childrenCacheVersion: number = -1;
 	/** @internal */
 	_styleSheetsList: StyleSheetList | null = null;
 
@@ -369,12 +381,20 @@ export class Document extends Node {
 	get children(): HTMLCollection<Element> {
 		if (this._childrenCol === null) {
 			this._childrenCol = new HTMLCollection(() => {
+				if (
+					this._childrenCache !== null &&
+					this._childrenCacheVersion === this._childVersion
+				) {
+					return this._childrenCache;
+				}
 				const out: Element[] = [];
 				let c = this._first;
 				while (c !== null) {
 					if (c._nodeType === NODE_ELEMENT) out.push(c as Element);
 					c = c._next;
 				}
+				this._childrenCache = out;
+				this._childrenCacheVersion = this._childVersion;
 				return out;
 			});
 		}
@@ -400,7 +420,12 @@ export class Document extends Node {
 
 	get styleSheets(): StyleSheetList {
 		if (this._styleSheetsList === null) {
+			let cache: CSSStyleSheet[] | null = null;
+			let cacheVersion = -1;
 			this._styleSheetsList = new StyleSheetList(() => {
+				if (cache !== null && cacheVersion === this._treeVersion) {
+					return cache;
+				}
 				const sheets: CSSStyleSheet[] = [];
 				let cur: Node | null = this._first;
 				while (cur !== null) {
@@ -419,6 +444,8 @@ export class Document extends Node {
 					if (cur === null || cur === this) break;
 					cur = cur._next;
 				}
+				cache = sheets;
+				cacheVersion = this._treeVersion;
 				return sheets;
 			});
 		}
@@ -438,7 +465,17 @@ export class Document extends Node {
 	}
 
 	get links(): HTMLCollection<Element> {
+		let cache: Element[] | null = null;
+		let cacheTreeVer = -1;
+		let cacheAttrVer = -1;
 		return new HTMLCollection(() => {
+			if (
+				cache !== null &&
+				cacheTreeVer === this._treeVersion &&
+				cacheAttrVer === this._attrVersion
+			) {
+				return cache;
+			}
 			const out: Element[] = [];
 			let cur: Node | null = this._first;
 			while (cur !== null) {
@@ -447,7 +484,7 @@ export class Document extends Node {
 					if (
 						el.namespaceURI === HTML_NAMESPACE &&
 						(el.localName === "a" || el.localName === "area") &&
-						el.hasAttribute("href")
+						el._hasAttrNullNS("href")
 					) {
 						out.push(el);
 					}
@@ -462,12 +499,20 @@ export class Document extends Node {
 				if (cur === null || cur === this) break;
 				cur = cur._next;
 			}
+			cache = out;
+			cacheTreeVer = this._treeVersion;
+			cacheAttrVer = this._attrVersion;
 			return out;
 		});
 	}
 
 	private _getHTMLTagCollection(localName: string): HTMLCollection<Element> {
+		let cache: Element[] | null = null;
+		let cacheVersion = -1;
 		return new HTMLCollection(() => {
+			if (cache !== null && cacheVersion === this._treeVersion) {
+				return cache;
+			}
 			const out: Element[] = [];
 			let cur: Node | null = this._first;
 			while (cur !== null) {
@@ -490,6 +535,8 @@ export class Document extends Node {
 				if (cur === null || cur === this) break;
 				cur = cur._next;
 			}
+			cache = out;
+			cacheVersion = this._treeVersion;
 			return out;
 		});
 	}
@@ -514,7 +561,7 @@ export class Document extends Node {
 
 	createElement(localName: string): Element {
 		const raw = String(localName);
-		if (!isValidXmlName(raw)) {
+		if (!isValidElementLocalName(raw)) {
 			throw new DOMException(
 				`'${raw}' is not a valid element name.`,
 				"InvalidCharacterError",
@@ -530,45 +577,11 @@ export class Document extends Node {
 	}
 
 	createElementNS(namespace: string | null, qualifiedName: string): Element {
-		const ns = namespace === "" || namespace === undefined ? null : namespace;
-		const qName = String(qualifiedName);
-		if (!isValidQName(qName)) {
-			throw new DOMException(
-				`'${qName}' is not a valid qualified name.`,
-				"InvalidCharacterError",
-			);
-		}
-		let prefix: string | null = null;
-		let localName = qName;
-		const colon = qName.indexOf(":");
-		if (colon !== -1) {
-			prefix = qName.slice(0, colon);
-			localName = qName.slice(colon + 1);
-		}
-		if (prefix !== null && ns === null) {
-			throw new DOMException(
-				"A namespace is required for a prefixed element.",
-				"NamespaceError",
-			);
-		}
-		if (prefix === "xml" && ns !== XML_NAMESPACE) {
-			throw new DOMException(
-				"The 'xml' prefix must use the XML namespace.",
-				"NamespaceError",
-			);
-		}
-		if ((qName === "xmlns" || prefix === "xmlns") && ns !== XMLNS_NAMESPACE) {
-			throw new DOMException(
-				"The 'xmlns' name must use the XMLNS namespace.",
-				"NamespaceError",
-			);
-		}
-		if (ns === XMLNS_NAMESPACE && qName !== "xmlns" && prefix !== "xmlns") {
-			throw new DOMException(
-				"Only 'xmlns' names may use the XMLNS namespace.",
-				"NamespaceError",
-			);
-		}
+		const [ns, prefix, localName] = validateAndExtract(
+			namespace,
+			qualifiedName,
+			"element",
+		);
 		return this._createElementRaw(ns, prefix, localName);
 	}
 
@@ -624,7 +637,7 @@ export class Document extends Node {
 
 	createAttribute(localName: string): Attr {
 		const raw = String(localName);
-		if (!isValidXmlName(raw)) {
+		if (!isValidAttributeLocalName(raw)) {
 			throw new DOMException(
 				`'${raw}' is not a valid attribute name.`,
 				"InvalidCharacterError",
@@ -635,75 +648,51 @@ export class Document extends Node {
 	}
 
 	createAttributeNS(namespace: string | null, qualifiedName: string): Attr {
-		const ns = namespace === "" || namespace === undefined ? null : namespace;
-		const qName = String(qualifiedName);
-		if (!isValidQName(qName)) {
-			throw new DOMException(
-				`'${qName}' is not a valid qualified name.`,
-				"InvalidCharacterError",
-			);
-		}
-		let prefix: string | null = null;
-		let localName = qName;
-		const colon = qName.indexOf(":");
-		if (colon !== -1) {
-			prefix = qName.slice(0, colon);
-			localName = qName.slice(colon + 1);
-		}
-		if (prefix !== null && ns === null) {
-			throw new DOMException(
-				"A namespace is required for a prefixed attribute.",
-				"NamespaceError",
-			);
-		}
-		if (prefix === "xml" && ns !== XML_NAMESPACE) {
-			throw new DOMException(
-				"The 'xml' prefix must use the XML namespace.",
-				"NamespaceError",
-			);
-		}
-		if ((qName === "xmlns" || prefix === "xmlns") && ns !== XMLNS_NAMESPACE) {
-			throw new DOMException(
-				"The 'xmlns' attribute must use the XMLNS namespace.",
-				"NamespaceError",
-			);
-		}
-		if (ns === XMLNS_NAMESPACE && qName !== "xmlns" && prefix !== "xmlns") {
-			throw new DOMException(
-				"Only 'xmlns' attributes may use the XMLNS namespace.",
-				"NamespaceError",
-			);
-		}
+		const [ns, prefix, localName] = validateAndExtract(
+			namespace,
+			qualifiedName,
+			"attribute",
+		);
 		return new Attr(ns, prefix, localName, "", this);
 	}
 
 	createEvent(interfaceName: string): Event {
 		const lower = asciiLower(String(interfaceName));
+		let event: Event;
 		if (
 			lower === "event" ||
 			lower === "events" ||
 			lower === "htmlevents" ||
 			lower === "svgevents"
 		) {
-			return new Event("");
-		}
-		if (lower === "customevent") {
-			return new CustomEvent("");
-		}
-		throw new DOMException(
-			`The provided event type ('${interfaceName}') is invalid.`,
-			"NotSupportedError",
-		);
-	}
-
-	importNode<T extends Node>(node: T, deep: boolean = false): T {
-		if (node._nodeType === NODE_DOCUMENT) {
+			event = new Event("");
+		} else if (lower === "customevent") {
+			event = new CustomEvent("");
+		} else {
 			throw new DOMException(
-				"The node provided is a document, which may not be imported.",
+				`The provided event type ('${interfaceName}') is invalid.`,
 				"NotSupportedError",
 			);
 		}
-		const copy = node.cloneNode(deep) as T;
+		event._initialized = false;
+		return event;
+	}
+
+	importNode<T extends Node>(
+		node: T,
+		options: boolean | { selfOnly?: boolean } = false,
+	): T {
+		if (node._nodeType === NODE_DOCUMENT || node instanceof ShadowRoot) {
+			throw new DOMException(
+				"The node provided is a document or shadow root, which may not be imported.",
+				"NotSupportedError",
+			);
+		}
+		const subtree =
+			typeof options === "object" && options !== null
+				? !options.selfOnly
+				: Boolean(options);
+		const copy = node.cloneNode(subtree) as T;
 		copy._adoptInto(this);
 		return copy;
 	}
@@ -713,6 +702,12 @@ export class Document extends Node {
 			throw new DOMException(
 				"The node provided is a document, which may not be adopted.",
 				"NotSupportedError",
+			);
+		}
+		if (node instanceof ShadowRoot) {
+			throw new DOMException(
+				"The node provided is a shadow root, which may not be adopted.",
+				"HierarchyRequestError",
 			);
 		}
 		if (node._parent !== null) {
@@ -780,26 +775,23 @@ export class Document extends Node {
 	}
 
 	prepend(...nodes: (Node | string)[]): void {
-		const first = this._first;
-		for (let i = 0; i < nodes.length; i++) {
-			this.insertBefore(convertNodeOrText(nodes[i], this), first);
-		}
+		const node = convertNodesToNode(nodes, this);
+		this.insertBefore(node, this._first);
 	}
 
 	append(...nodes: (Node | string)[]): void {
-		for (let i = 0; i < nodes.length; i++) {
-			this.appendChild(convertNodeOrText(nodes[i], this));
-		}
+		const node = convertNodesToNode(nodes, this);
+		this.appendChild(node);
 	}
 
 	replaceChildren(...nodes: (Node | string)[]): void {
+		const node = convertNodesToNode(nodes, this);
+		this._ensurePreInsertionValidity(node, null, null, true);
 		while (this._first !== null) {
 			this._removeChildFast(this._first);
 		}
 		this._invalidateChildren();
-		for (let i = 0; i < nodes.length; i++) {
-			this.appendChild(convertNodeOrText(nodes[i], this));
-		}
+		this._insertValidated(node, null);
 	}
 
 	override cloneNode(deep: boolean = false): Document {
@@ -811,6 +803,9 @@ export class Document extends Node {
 		copy.URL = this.URL;
 		copy.documentURI = this.documentURI;
 		copy._quirksMode = this._quirksMode;
+		if (this._xmlDeclaration !== null) {
+			copy._xmlDeclaration = { ...this._xmlDeclaration };
+		}
 		if (deep) {
 			let c = this._first;
 			while (c !== null) {

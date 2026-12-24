@@ -6,6 +6,8 @@ import { CharacterData } from "./character-data.ts";
 import { DocumentFragment } from "./document-fragment.ts";
 import { DOMException } from "./exceptions.ts";
 import {
+	DOC_POS_CONTAINED_BY,
+	DOC_POS_CONTAINS,
 	DOC_POS_FOLLOWING,
 	DOC_POS_PRECEDING,
 	FILTER_ACCEPT,
@@ -15,6 +17,7 @@ import {
 	NODE_CDATA_SECTION,
 	NODE_COMMENT,
 	NODE_DOCUMENT,
+	NODE_DOCUMENT_FRAGMENT,
 	NODE_DOCUMENT_TYPE,
 	NODE_ELEMENT,
 	NODE_PROCESSING_INSTRUCTION,
@@ -65,17 +68,27 @@ export const NodeFilter = {
 } as const;
 
 function applyFilter(
+	traverser: { _isActive: boolean; whatToShow: number; filter: NodeFilter | null },
 	node: Node,
-	whatToShow: number,
-	filter: NodeFilter | null,
 ): number {
+	if (traverser._isActive) {
+		throw new DOMException(
+			"Recursive traversal invocation is not allowed.",
+			"InvalidStateError",
+		);
+	}
 	const nthBit = 1 << (node._nodeType - 1);
-	if ((whatToShow & nthBit) === 0) {
+	if ((traverser.whatToShow & nthBit) === 0) {
 		return FILTER_SKIP;
 	}
+	const filter = traverser.filter;
 	if (filter === null) return FILTER_ACCEPT;
-	if (typeof filter === "function") return filter(node);
-	return filter.acceptNode(node);
+	traverser._isActive = true;
+	try {
+		return typeof filter === "function" ? filter(node) : filter.acceptNode(node);
+	} finally {
+		traverser._isActive = false;
+	}
 }
 
 function nextNodeInTree(node: Node, root: Node): Node | null {
@@ -106,6 +119,8 @@ export class NodeIterator {
 	readonly filter: NodeFilter | null;
 	referenceNode: Node;
 	pointerBeforeReferenceNode: boolean = true;
+	/** @internal */
+	_isActive: boolean = false;
 
 	constructor(
 		root: Node,
@@ -128,7 +143,7 @@ export class NodeIterator {
 				node = nextNodeInTree(node, this.root);
 				if (node === null) return null;
 			}
-			const result = applyFilter(node, this.whatToShow, this.filter);
+			const result = applyFilter(this, node);
 			if (result === FILTER_ACCEPT) {
 				this.referenceNode = node;
 				this.pointerBeforeReferenceNode = false;
@@ -147,7 +162,7 @@ export class NodeIterator {
 				node = prevNodeInTree(node, this.root);
 				if (node === null) return null;
 			}
-			const result = applyFilter(node, this.whatToShow, this.filter);
+			const result = applyFilter(this, node);
 			if (result === FILTER_ACCEPT) {
 				this.referenceNode = node;
 				this.pointerBeforeReferenceNode = true;
@@ -166,6 +181,8 @@ export class TreeWalker {
 	readonly whatToShow: number;
 	readonly filter: NodeFilter | null;
 	currentNode: Node;
+	/** @internal */
+	_isActive: boolean = false;
 
 	constructor(
 		root: Node,
@@ -182,10 +199,7 @@ export class TreeWalker {
 		let node: Node | null = this.currentNode;
 		while (node !== null && node !== this.root) {
 			node = node._parent;
-			if (
-				node !== null &&
-				applyFilter(node, this.whatToShow, this.filter) === FILTER_ACCEPT
-			) {
+			if (node !== null && applyFilter(this, node) === FILTER_ACCEPT) {
 				this.currentNode = node;
 				return node;
 			}
@@ -206,7 +220,7 @@ export class TreeWalker {
 			? this.currentNode._first
 			: this.currentNode._last;
 		while (node !== null) {
-			const result = applyFilter(node, this.whatToShow, this.filter);
+			const result = applyFilter(this, node);
 			if (result === FILTER_ACCEPT) {
 				this.currentNode = node;
 				return node;
@@ -249,7 +263,7 @@ export class TreeWalker {
 			let sibling = next ? node._next : node._prev;
 			while (sibling !== null) {
 				node = sibling;
-				const result = applyFilter(node, this.whatToShow, this.filter);
+				const result = applyFilter(this, node);
 				if (result === FILTER_ACCEPT) {
 					this.currentNode = node;
 					return node;
@@ -261,7 +275,7 @@ export class TreeWalker {
 			}
 			const parent = node._parent;
 			if (parent === null || parent === this.root) return null;
-			if (applyFilter(parent, this.whatToShow, this.filter) === FILTER_ACCEPT) {
+			if (applyFilter(this, parent) === FILTER_ACCEPT) {
 				return null;
 			}
 			node = parent;
@@ -274,10 +288,10 @@ export class TreeWalker {
 			let sibling = node._prev;
 			while (sibling !== null) {
 				node = sibling;
-				let result = applyFilter(node, this.whatToShow, this.filter);
+				let result = applyFilter(this, node);
 				while (result !== FILTER_REJECT && node._last !== null) {
 					node = node._last;
-					result = applyFilter(node, this.whatToShow, this.filter);
+					result = applyFilter(this, node);
 				}
 				if (result === FILTER_ACCEPT) {
 					this.currentNode = node;
@@ -287,7 +301,7 @@ export class TreeWalker {
 			}
 			if (node === this.root || node._parent === null) return null;
 			node = node._parent;
-			if (applyFilter(node, this.whatToShow, this.filter) === FILTER_ACCEPT) {
+			if (applyFilter(this, node) === FILTER_ACCEPT) {
 				this.currentNode = node;
 				return node;
 			}
@@ -301,7 +315,7 @@ export class TreeWalker {
 		while (true) {
 			while (result !== FILTER_REJECT && node._first !== null) {
 				node = node._first;
-				result = applyFilter(node, this.whatToShow, this.filter);
+				result = applyFilter(this, node);
 				if (result === FILTER_ACCEPT) {
 					this.currentNode = node;
 					return node;
@@ -317,7 +331,7 @@ export class TreeWalker {
 				temp = temp._parent;
 			}
 			if (temp === null) return null;
-			result = applyFilter(node, this.whatToShow, this.filter);
+			result = applyFilter(this, node);
 			if (result === FILTER_ACCEPT) {
 				this.currentNode = node;
 				return node;
@@ -337,7 +351,7 @@ function getNodeLength(node: Node): number {
 	) {
 		return (node as CharacterData)._data.length;
 	}
-	return node._getChildArray().length;
+	return node._childCount();
 }
 
 function getNodeIndex(node: Node): number {
@@ -356,6 +370,36 @@ function getRoot(node: Node): Node {
 	return cur;
 }
 
+function isContainedInRange(
+	node: Node,
+	sc: Node,
+	so: number,
+	ec: Node,
+	eo: number,
+): boolean {
+	return (
+		comparePoints(node, 0, sc, so) > 0 &&
+		comparePoints(node, getNodeLength(node), ec, eo) < 0
+	);
+}
+
+function isPartiallyContainedInRange(
+	node: Node,
+	sc: Node,
+	ec: Node,
+): boolean {
+	return node.contains(sc) !== node.contains(ec);
+}
+
+function nextNodeSkippingSubtree(node: Node, root: Node): Node | null {
+	let cur: Node | null = node;
+	while (cur !== null && cur !== root) {
+		if (cur._next !== null) return cur._next;
+		cur = cur._parent;
+	}
+	return null;
+}
+
 function comparePoints(
 	nodeA: Node,
 	offsetA: number,
@@ -368,6 +412,26 @@ function comparePoints(
 		return 0;
 	}
 	const pos = nodeA.compareDocumentPosition(nodeB);
+	if (pos & DOC_POS_CONTAINED_BY) {
+		// nodeA is an ancestor of nodeB
+		let child: Node | null = nodeB;
+		while (child !== null && child._parent !== nodeA) {
+			child = child._parent;
+		}
+		if (child !== null) {
+			return getNodeIndex(child) < offsetA ? 1 : -1;
+		}
+	}
+	if (pos & DOC_POS_CONTAINS) {
+		// nodeB is an ancestor of nodeA
+		let child: Node | null = nodeA;
+		while (child !== null && child._parent !== nodeB) {
+			child = child._parent;
+		}
+		if (child !== null) {
+			return getNodeIndex(child) < offsetB ? -1 : 1;
+		}
+	}
 	if (pos & DOC_POS_FOLLOWING) {
 		return -1;
 	}
@@ -438,10 +502,10 @@ export class Range extends AbstractRange {
 	static readonly END_TO_END = RANGE_END_TO_END;
 	static readonly END_TO_START = RANGE_END_TO_START;
 
-	readonly START_TO_START = RANGE_START_TO_START;
-	readonly START_TO_END = RANGE_START_TO_END;
-	readonly END_TO_END = RANGE_END_TO_END;
-	readonly END_TO_START = RANGE_END_TO_START;
+	declare readonly START_TO_START: number;
+	declare readonly START_TO_END: number;
+	declare readonly END_TO_END: number;
+	declare readonly END_TO_START: number;
 
 	constructor() {
 		// Initialize with null placeholder; Document.createRange() sets container to doc.
@@ -570,7 +634,8 @@ export class Range extends AbstractRange {
 	}
 
 	compareBoundaryPoints(how: number, sourceRange: Range): number {
-		if (how < 0 || how > 3) {
+		const h = how & 0xffff;
+		if (h > 3) {
 			throw new DOMException(
 				"Invalid comparison type.",
 				"NotSupportedError",
@@ -586,17 +651,17 @@ export class Range extends AbstractRange {
 		let thisPointOffset: number;
 		let srcPointNode: Node;
 		let srcPointOffset: number;
-		if (how === RANGE_START_TO_START) {
+		if (h === RANGE_START_TO_START) {
 			thisPointNode = this.startContainer;
 			thisPointOffset = this.startOffset;
 			srcPointNode = sourceRange.startContainer;
 			srcPointOffset = sourceRange.startOffset;
-		} else if (how === RANGE_START_TO_END) {
+		} else if (h === RANGE_START_TO_END) {
 			thisPointNode = this.endContainer;
 			thisPointOffset = this.endOffset;
 			srcPointNode = sourceRange.startContainer;
 			srcPointOffset = sourceRange.startOffset;
-		} else if (how === RANGE_END_TO_END) {
+		} else if (h === RANGE_END_TO_END) {
 			thisPointNode = this.endContainer;
 			thisPointOffset = this.endOffset;
 			srcPointNode = sourceRange.endContainer;
@@ -624,36 +689,317 @@ export class Range extends AbstractRange {
 		return r;
 	}
 
-	cloneContents(): DocumentFragment {
-		const doc =
-			this.startContainer._nodeType === NODE_DOCUMENT
-				? this.startContainer._ownerDocument
-				: this.startContainer._ownerDocument;
-		const frag = new DocumentFragment(doc);
+	deleteContents(): void {
+		if (this.collapsed) return;
+		const origSC = this.startContainer;
+		const origSO = this.startOffset;
+		const origEC = this.endContainer;
+		const origEO = this.endOffset;
+
+		if (origSC === origEC && origSC instanceof CharacterData) {
+			origSC.replaceData(origSO, origEO - origSO, "");
+			this.endOffset = origSO;
+			return;
+		}
+
+		const nodesToRemove: Node[] = [];
+		const common = this.commonAncestorContainer;
+		let cur: Node | null = nextNodeInTree(common, common);
+		while (cur !== null) {
+			if (isContainedInRange(cur, origSC, origSO, origEC, origEO)) {
+				nodesToRemove.push(cur);
+				cur = nextNodeSkippingSubtree(cur, common);
+			} else {
+				cur = nextNodeInTree(cur, common);
+			}
+		}
+
+		let newNode: Node;
+		let newOffset: number;
+		if (origSC.contains(origEC)) {
+			newNode = origSC;
+			newOffset = origSO;
+		} else {
+			let ref: Node = origSC;
+			while (ref._parent !== null && !ref._parent.contains(origEC)) {
+				ref = ref._parent;
+			}
+			newNode = ref._parent!;
+			newOffset = getNodeIndex(ref) + 1;
+		}
+		this.startContainer = newNode;
+		this.startOffset = newOffset;
+		this.endContainer = newNode;
+		this.endOffset = newOffset;
+
+		if (origSC instanceof CharacterData) {
+			origSC.replaceData(origSO, origSC._data.length - origSO, "");
+		}
+		for (let i = 0; i < nodesToRemove.length; i++) {
+			const n = nodesToRemove[i];
+			if (n._parent !== null) n._parent.removeChild(n);
+		}
+		if (origEC instanceof CharacterData) {
+			origEC.replaceData(0, origEO, "");
+		}
+	}
+
+	extractContents(): DocumentFragment {
+		const frag = new DocumentFragment(this.startContainer._ownerDocument);
 		if (this.collapsed) return frag;
 
-		if (
-			this.startContainer === this.endContainer &&
-			this.startContainer instanceof CharacterData
-		) {
-			const clone = this.startContainer.cloneNode(false) as CharacterData;
-			clone._data = this.startContainer._data.slice(
-				this.startOffset,
-				this.endOffset,
-			);
+		const origSC = this.startContainer;
+		const origSO = this.startOffset;
+		const origEC = this.endContainer;
+		const origEO = this.endOffset;
+
+		if (origSC === origEC && origSC instanceof CharacterData) {
+			const clone = origSC.cloneNode(false) as CharacterData;
+			clone._data = origSC._data.slice(origSO, origEO);
+			frag._appendChildFast(clone);
+			origSC.replaceData(origSO, origEO - origSO, "");
+			this.endOffset = origSO;
+			return frag;
+		}
+
+		const common = this.commonAncestorContainer;
+		let firstPartial: Node | null = null;
+		if (!origSC.contains(origEC)) {
+			let c = common._first;
+			while (c !== null) {
+				if (isPartiallyContainedInRange(c, origSC, origEC)) {
+					firstPartial = c;
+					break;
+				}
+				c = c._next;
+			}
+		}
+		let lastPartial: Node | null = null;
+		if (!origEC.contains(origSC)) {
+			let c = common._last;
+			while (c !== null) {
+				if (isPartiallyContainedInRange(c, origSC, origEC)) {
+					lastPartial = c;
+					break;
+				}
+				c = c._prev;
+			}
+		}
+
+		const contained: Node[] = [];
+		let c = common._first;
+		while (c !== null) {
+			if (isContainedInRange(c, origSC, origSO, origEC, origEO)) {
+				if (c._nodeType === NODE_DOCUMENT_TYPE) {
+					throw new DOMException(
+						"Cannot extract a DocumentType node.",
+						"HierarchyRequestError",
+					);
+				}
+				contained.push(c);
+			}
+			c = c._next;
+		}
+
+		let newNode: Node;
+		let newOffset: number;
+		if (origSC.contains(origEC)) {
+			newNode = origSC;
+			newOffset = origSO;
+		} else {
+			let ref: Node = origSC;
+			while (ref._parent !== null && !ref._parent.contains(origEC)) {
+				ref = ref._parent;
+			}
+			newNode = ref._parent!;
+			newOffset = getNodeIndex(ref) + 1;
+		}
+		this.startContainer = newNode;
+		this.startOffset = newOffset;
+		this.endContainer = newNode;
+		this.endOffset = newOffset;
+
+		if (firstPartial !== null) {
+			if (firstPartial instanceof CharacterData) {
+				const clone = firstPartial.cloneNode(false) as CharacterData;
+				clone._data = origSC instanceof CharacterData ? origSC._data.slice(origSO) : "";
+				frag._appendChildFast(clone);
+				if (origSC instanceof CharacterData) {
+					origSC.replaceData(origSO, origSC._data.length - origSO, "");
+				}
+			} else {
+				const clone = firstPartial.cloneNode(false);
+				frag._appendChildFast(clone);
+				const sub = new Range();
+				sub.startContainer = origSC;
+				sub.startOffset = origSO;
+				sub.endContainer = firstPartial;
+				sub.endOffset = getNodeLength(firstPartial);
+				const subFrag = sub.extractContents();
+				clone.appendChild(subFrag);
+			}
+		}
+
+		for (let i = 0; i < contained.length; i++) {
+			frag.appendChild(contained[i]);
+		}
+
+		if (lastPartial !== null) {
+			if (lastPartial instanceof CharacterData) {
+				const clone = lastPartial.cloneNode(false) as CharacterData;
+				clone._data = origEC instanceof CharacterData ? origEC._data.slice(0, origEO) : "";
+				frag._appendChildFast(clone);
+				if (origEC instanceof CharacterData) {
+					origEC.replaceData(0, origEO, "");
+				}
+			} else {
+				const clone = lastPartial.cloneNode(false);
+				frag._appendChildFast(clone);
+				const sub = new Range();
+				sub.startContainer = lastPartial;
+				sub.startOffset = 0;
+				sub.endContainer = origEC;
+				sub.endOffset = origEO;
+				const subFrag = sub.extractContents();
+				clone.appendChild(subFrag);
+			}
+		}
+
+		return frag;
+	}
+
+	cloneContents(): DocumentFragment {
+		const frag = new DocumentFragment(this.startContainer._ownerDocument);
+		if (this.collapsed) return frag;
+
+		const origSC = this.startContainer;
+		const origSO = this.startOffset;
+		const origEC = this.endContainer;
+		const origEO = this.endOffset;
+
+		if (origSC === origEC && origSC instanceof CharacterData) {
+			const clone = origSC.cloneNode(false) as CharacterData;
+			clone._data = origSC._data.slice(origSO, origEO);
 			frag._appendChildFast(clone);
 			return frag;
 		}
 
 		const common = this.commonAncestorContainer;
-		const children = common._getChildArray();
-		for (let i = 0; i < children.length; i++) {
-			const child = children[i];
-			if (this.intersectsNode(child)) {
-				frag._appendChildFast(child.cloneNode(true));
+		let firstPartial: Node | null = null;
+		if (!origSC.contains(origEC)) {
+			let c = common._first;
+			while (c !== null) {
+				if (isPartiallyContainedInRange(c, origSC, origEC)) {
+					firstPartial = c;
+					break;
+				}
+				c = c._next;
 			}
 		}
+		let lastPartial: Node | null = null;
+		if (!origEC.contains(origSC)) {
+			let c = common._last;
+			while (c !== null) {
+				if (isPartiallyContainedInRange(c, origSC, origEC)) {
+					lastPartial = c;
+					break;
+				}
+				c = c._prev;
+			}
+		}
+
+		const contained: Node[] = [];
+		let c = common._first;
+		while (c !== null) {
+			if (isContainedInRange(c, origSC, origSO, origEC, origEO)) {
+				if (c._nodeType === NODE_DOCUMENT_TYPE) {
+					throw new DOMException(
+						"Cannot clone a DocumentType node.",
+						"HierarchyRequestError",
+					);
+				}
+				contained.push(c);
+			}
+			c = c._next;
+		}
+
+		if (firstPartial !== null) {
+			if (firstPartial instanceof CharacterData) {
+				const clone = firstPartial.cloneNode(false) as CharacterData;
+				clone._data = origSC instanceof CharacterData ? origSC._data.slice(origSO) : "";
+				frag._appendChildFast(clone);
+			} else {
+				const clone = firstPartial.cloneNode(false);
+				frag._appendChildFast(clone);
+				const sub = new Range();
+				sub.startContainer = origSC;
+				sub.startOffset = origSO;
+				sub.endContainer = firstPartial;
+				sub.endOffset = getNodeLength(firstPartial);
+				clone.appendChild(sub.cloneContents());
+			}
+		}
+
+		for (let i = 0; i < contained.length; i++) {
+			frag._appendChildFast(contained[i].cloneNode(true));
+		}
+
+		if (lastPartial !== null) {
+			if (lastPartial instanceof CharacterData) {
+				const clone = lastPartial.cloneNode(false) as CharacterData;
+				clone._data = origEC instanceof CharacterData ? origEC._data.slice(0, origEO) : "";
+				frag._appendChildFast(clone);
+			} else {
+				const clone = lastPartial.cloneNode(false);
+				frag._appendChildFast(clone);
+				const sub = new Range();
+				sub.startContainer = lastPartial;
+				sub.startOffset = 0;
+				sub.endContainer = origEC;
+				sub.endOffset = origEO;
+				clone.appendChild(sub.cloneContents());
+			}
+		}
+
 		return frag;
+	}
+
+	surroundContents(newParent: Node): void {
+		const sc = this.startContainer;
+		const ec = this.endContainer;
+		const common = this.commonAncestorContainer;
+		let cur: Node | null = nextNodeInTree(common, common);
+		while (cur !== null) {
+			if (
+				cur._nodeType !== NODE_TEXT &&
+				isPartiallyContainedInRange(cur, sc, ec)
+			) {
+				throw new DOMException(
+					"The range partially selects a non-Text node.",
+					"InvalidStateError",
+				);
+			}
+			cur = nextNodeInTree(cur, common);
+		}
+		const nt = newParent._nodeType;
+		if (
+			nt === NODE_DOCUMENT ||
+			nt === NODE_DOCUMENT_TYPE ||
+			nt === NODE_DOCUMENT_FRAGMENT
+		) {
+			throw new DOMException(
+				"newParent cannot be a Document, DocumentType, or DocumentFragment.",
+				"InvalidNodeTypeError",
+			);
+		}
+		const frag = this.extractContents();
+		while (newParent._first !== null) {
+			newParent._removeChildFast(newParent._first);
+		}
+		newParent._invalidateChildren();
+		this.insertNode(newParent);
+		newParent.appendChild(frag);
+		this.selectNode(newParent);
 	}
 
 	intersectsNode(node: Node): boolean {
@@ -695,20 +1041,41 @@ export class Range extends AbstractRange {
 
 	insertNode(node: Node): void {
 		const sc = this.startContainer;
-		if (sc instanceof CharacterData) {
-			const remainder = sc._data.slice(this.startOffset);
-			sc._data = sc._data.slice(0, this.startOffset);
-			const after = sc.cloneNode(false) as CharacterData;
-			after._data = remainder;
-			const parent = sc._parent;
-			if (parent !== null) {
-				parent.insertBefore(node, sc._next);
-				parent.insertBefore(after, node._next);
-			}
-			return;
+		const scType = sc._nodeType;
+		if (
+			scType === NODE_PROCESSING_INSTRUCTION ||
+			scType === NODE_COMMENT ||
+			(scType === NODE_TEXT && sc._parent === null) ||
+			sc === node
+		) {
+			throw new DOMException(
+				"Cannot insert node at this range start position.",
+				"HierarchyRequestError",
+			);
 		}
-		const ref = sc._getChildArray()[this.startOffset] ?? null;
-		sc.insertBefore(node, ref);
+		let referenceNode: Node | null =
+			scType === NODE_TEXT ? sc : sc._childAt(this.startOffset);
+		const parent = referenceNode === null ? sc : referenceNode._parent!;
+		parent._ensurePreInsertionValidity(node, referenceNode);
+		if (scType === NODE_TEXT) {
+			const text = sc as unknown as import("./character-data.ts").Text;
+			referenceNode = text.splitText(this.startOffset);
+		}
+		if (node === referenceNode) {
+			referenceNode = referenceNode._next;
+		}
+		if (node._parent !== null) {
+			node._parent.removeChild(node);
+		}
+		let newOffset =
+			referenceNode === null ? getNodeLength(parent) : getNodeIndex(referenceNode);
+		newOffset +=
+			node._nodeType === NODE_DOCUMENT_FRAGMENT ? node._childCount() : 1;
+		parent.insertBefore(node, referenceNode);
+		if (this.collapsed) {
+			this.endContainer = parent;
+			this.endOffset = newOffset;
+		}
 	}
 
 	createContextualFragment(fragment: string): DocumentFragment {
@@ -729,19 +1096,19 @@ export class Range extends AbstractRange {
 
 	override toString(): string {
 		if (this.collapsed) return "";
-		if (
-			this.startContainer === this.endContainer &&
-			this.startContainer instanceof CharacterData
-		) {
-			return this.startContainer._data.slice(this.startOffset, this.endOffset);
-		}
-		let out = "";
 		const sc = this.startContainer;
 		const ec = this.endContainer;
-		let cur: Node | null =
-			sc instanceof CharacterData
-				? sc
-				: (sc._getChildArray()[this.startOffset] ?? null);
+		if (sc === ec && sc instanceof CharacterData) {
+			return sc._data.slice(this.startOffset, this.endOffset);
+		}
+		const common = this.commonAncestorContainer;
+		let out = "";
+		let cur: Node | null;
+		if (sc instanceof CharacterData) {
+			cur = sc;
+		} else {
+			cur = sc._childAt(this.startOffset) ?? nextNodeSkippingSubtree(sc, common);
+		}
 		while (cur !== null) {
 			if (cur._nodeType === NODE_TEXT || cur._nodeType === NODE_CDATA_SECTION) {
 				const text = (cur as CharacterData)._data;
@@ -758,10 +1125,17 @@ export class Range extends AbstractRange {
 				}
 			}
 			if (cur === ec) break;
-			const next = nextNodeInTree(cur, this.commonAncestorContainer);
+			const next = nextNodeInTree(cur, common);
 			if (next === null) break;
 			cur = next;
 		}
 		return out;
 	}
 }
+
+Object.defineProperties(Range.prototype, {
+	START_TO_START: { value: RANGE_START_TO_START, enumerable: true },
+	START_TO_END: { value: RANGE_START_TO_END, enumerable: true },
+	END_TO_END: { value: RANGE_END_TO_END, enumerable: true },
+	END_TO_START: { value: RANGE_END_TO_START, enumerable: true },
+});

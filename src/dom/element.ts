@@ -1,6 +1,11 @@
 // Standard WHATWG DOM Element implementation with fast cached id/class/style hooks.
 
-import { Node } from "./node.ts";
+import {
+	Node,
+	findViableNextSibling,
+	findViablePreviousSibling,
+	validateAndExtract,
+} from "./node.ts";
 import { Attr } from "./attr.ts";
 import { DOMException } from "./exceptions.ts";
 import {
@@ -12,32 +17,55 @@ import {
 import type { NodeList } from "./collections.ts";
 import { convertNodeOrText } from "./character-data.ts";
 import type { Text } from "./character-data.ts";
-import { ShadowRoot } from "./document-fragment.ts";
+import { ShadowRoot, convertNodesToNode } from "./document-fragment.ts";
 import type { ShadowRootMode } from "./document-fragment.ts";
 import {
 	HTML_NAMESPACE,
 	NODE_CDATA_SECTION,
+	NODE_DOCUMENT,
 	NODE_ELEMENT,
 	NODE_TEXT,
 	XMLNS_NAMESPACE,
-	XML_NAMESPACE,
 } from "./constants.ts";
 import {
 	asciiEqualIgnoreCase,
 	asciiLower,
 	asciiUpper,
 	isAsciiWhitespace,
-	isValidQName,
-	isValidXmlName,
+	isValidAttributeLocalName,
+	isValidCustomElementName,
 } from "../internal/char.ts";
 import { hooks } from "../internal/hooks.ts";
 import type { Document } from "./document.ts";
 import type { CSSStyleDeclaration } from "../css/style-declaration.ts";
 
+const VALID_SHADOW_HOSTS = new Set<string>([
+	"article",
+	"aside",
+	"blockquote",
+	"body",
+	"div",
+	"footer",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"header",
+	"main",
+	"nav",
+	"p",
+	"section",
+	"span",
+]);
+
 export interface ShadowRootInit {
 	mode: ShadowRootMode;
 	delegatesFocus?: boolean;
 	slotAssignment?: "named" | "manual";
+	serializable?: boolean;
+	clonable?: boolean;
 }
 
 export class Element extends Node {
@@ -62,6 +90,10 @@ export class Element extends Node {
 	_classList: DOMTokenList | null = null;
 	/** @internal */
 	_childrenCol: HTMLCollection<Element> | null = null;
+	/** @internal */
+	_childrenCache: Element[] | null = null;
+	/** @internal */
+	_childrenCacheVersion: number = -1;
 	/** @internal */
 	_shadowRoot: ShadowRoot | null = null;
 	/** @internal */
@@ -146,12 +178,20 @@ export class Element extends Node {
 	get children(): HTMLCollection<Element> {
 		if (this._childrenCol === null) {
 			this._childrenCol = new HTMLCollection(() => {
+				if (
+					this._childrenCache !== null &&
+					this._childrenCacheVersion === this._childVersion
+				) {
+					return this._childrenCache;
+				}
 				const out: Element[] = [];
 				let c = this._first;
 				while (c !== null) {
 					if (c._nodeType === NODE_ELEMENT) out.push(c as unknown as Element);
 					c = c._next;
 				}
+				this._childrenCache = out;
+				this._childrenCacheVersion = this._childVersion;
 				return out;
 			});
 		}
@@ -286,12 +326,19 @@ export class Element extends Node {
 	/** @internal */
 	_onAttributeChanged(attr: Attr, value: string | null): void {
 		this._attrVersion++;
+		const doc = this._ownerDocument;
+		if (doc !== null) {
+			doc._attrVersion++;
+		}
 		if (attr.namespaceURI === null) {
 			const ln = attr.localName;
 			if (ln === "id") {
 				this._id = value ?? "";
 			} else if (ln === "class") {
 				this._classes = null;
+				if (doc !== null) {
+					doc._classVersion++;
+				}
 			} else if (ln === "style" && this._styleDecl !== null && !this._syncingStyle) {
 				this._styleDecl._parseFromAttribute(value ?? "");
 			}
@@ -399,18 +446,19 @@ export class Element extends Node {
 	}
 
 	getAttributeNodeNS(namespace: string | null, localName: string): Attr | null {
-		const ns = namespace === "" || namespace === undefined ? null : namespace;
+		const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+		const ln = String(localName);
 		const attrs = this._attrs;
 		for (let i = 0; i < attrs.length; i++) {
 			const a = attrs[i];
-			if (a.namespaceURI === ns && a.localName === localName) return a;
+			if (a.namespaceURI === ns && a.localName === ln) return a;
 		}
 		return null;
 	}
 
 	setAttribute(qualifiedName: string, value: string): void {
 		const rawName = String(qualifiedName);
-		if (!isValidXmlName(rawName)) {
+		if (!isValidAttributeLocalName(rawName)) {
 			throw new DOMException(
 				`'${rawName}' is not a valid attribute name.`,
 				"InvalidCharacterError",
@@ -437,55 +485,23 @@ export class Element extends Node {
 		qualifiedName: string,
 		value: string,
 	): void {
-		const ns = namespace === "" || namespace === undefined ? null : namespace;
-		const qName = String(qualifiedName);
-		if (!isValidQName(qName)) {
-			throw new DOMException(
-				`'${qName}' is not a valid qualified name.`,
-				"InvalidCharacterError",
-			);
-		}
-		let prefix: string | null = null;
-		let localName = qName;
-		const colon = qName.indexOf(":");
-		if (colon !== -1) {
-			prefix = qName.slice(0, colon);
-			localName = qName.slice(colon + 1);
-		}
-		if (prefix !== null && ns === null) {
-			throw new DOMException(
-				"A namespace is required for a prefixed attribute.",
-				"NamespaceError",
-			);
-		}
-		if (prefix === "xml" && ns !== XML_NAMESPACE) {
-			throw new DOMException(
-				"The 'xml' prefix must use the XML namespace.",
-				"NamespaceError",
-			);
-		}
-		if ((qName === "xmlns" || prefix === "xmlns") && ns !== XMLNS_NAMESPACE) {
-			throw new DOMException(
-				"The 'xmlns' attribute must use the XMLNS namespace.",
-				"NamespaceError",
-			);
-		}
-		if (ns === XMLNS_NAMESPACE && qName !== "xmlns" && prefix !== "xmlns") {
-			throw new DOMException(
-				"Only 'xmlns' attributes may use the XMLNS namespace.",
-				"NamespaceError",
-			);
-		}
-
+		const [ns, prefix, localName] = validateAndExtract(
+			namespace,
+			qualifiedName,
+			"attribute",
+		);
 		const strVal = String(value);
-		const existing = this.getAttributeNodeNS(ns, localName);
-		if (existing !== null) {
-			existing.value = strVal;
-			return;
+		const attrs = this._attrs;
+		for (let i = 0; i < attrs.length; i++) {
+			const a = attrs[i];
+			if (a.namespaceURI === ns && a.localName === localName) {
+				a.value = strVal;
+				return;
+			}
 		}
 		const attr = new Attr(ns, prefix, localName, strVal, this._ownerDocument);
 		attr._ownerElement = this;
-		this._attrs.push(attr);
+		attrs.push(attr);
 		this._onAttributeChanged(attr, strVal);
 	}
 
@@ -506,11 +522,12 @@ export class Element extends Node {
 	}
 
 	removeAttributeNS(namespace: string | null, localName: string): void {
-		const ns = namespace === "" || namespace === undefined ? null : namespace;
+		const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+		const ln = String(localName);
 		const attrs = this._attrs;
 		for (let i = 0; i < attrs.length; i++) {
 			const a = attrs[i];
-			if (a.namespaceURI === ns && a.localName === localName) {
+			if (a.namespaceURI === ns && a.localName === ln) {
 				attrs.splice(i, 1);
 				a._ownerElement = null;
 				this._onAttributeChanged(a, null);
@@ -521,26 +538,34 @@ export class Element extends Node {
 
 	toggleAttribute(qualifiedName: string, force?: boolean): boolean {
 		const rawName = String(qualifiedName);
-		if (!isValidXmlName(rawName)) {
+		if (!isValidAttributeLocalName(rawName)) {
 			throw new DOMException(
 				`'${rawName}' is not a valid attribute name.`,
 				"InvalidCharacterError",
 			);
 		}
 		const name = this._isHTMLElementInHTMLDoc() ? asciiLower(rawName) : rawName;
-		const has = this.hasAttribute(name);
-		if (!has) {
-			if (force === undefined || force) {
-				this.setAttribute(name, "");
+		const attrs = this._attrs;
+		for (let i = 0; i < attrs.length; i++) {
+			if (attrs[i]._name === name) {
+				if (force === undefined || !force) {
+					const removed = attrs[i];
+					attrs.splice(i, 1);
+					removed._ownerElement = null;
+					this._onAttributeChanged(removed, null);
+					return false;
+				}
 				return true;
 			}
-			return false;
 		}
-		if (force === undefined || !force) {
-			this.removeAttribute(name);
-			return false;
+		if (force === undefined || force) {
+			const attr = new Attr(null, null, name, "", this._ownerDocument);
+			attr._ownerElement = this;
+			attrs.push(attr);
+			this._onAttributeChanged(attr, "");
+			return true;
 		}
-		return true;
+		return false;
 	}
 
 	setAttributeNode(attr: Attr): Attr | null {
@@ -613,6 +638,22 @@ export class Element extends Node {
 	}
 
 	attachShadow(init: ShadowRootInit): ShadowRoot {
+		const mode = init?.mode;
+		if (mode !== "open" && mode !== "closed") {
+			throw new TypeError(
+				`The provided value '${String(mode)}' is not a valid enum value of type ShadowRootMode.`,
+			);
+		}
+		if (
+			this.namespaceURI !== HTML_NAMESPACE ||
+			(!VALID_SHADOW_HOSTS.has(this.localName) &&
+				!isValidCustomElementName(this.localName))
+		) {
+			throw new DOMException(
+				`This element ('${this.localName}') does not support attachShadow.`,
+				"NotSupportedError",
+			);
+		}
 		if (this._shadowRoot !== null) {
 			throw new DOMException(
 				"Shadow root cannot be created on a host which already hosts a shadow tree.",
@@ -621,9 +662,11 @@ export class Element extends Node {
 		}
 		const root = new ShadowRoot(
 			this,
-			init.mode,
+			mode,
 			Boolean(init.delegatesFocus),
 			init.slotAssignment ?? "named",
+			Boolean(init.serializable),
+			Boolean(init.clonable),
 		);
 		this._shadowRoot = root;
 		return root;
@@ -699,7 +742,7 @@ export class Element extends Node {
 	set outerHTML(value: string) {
 		const parent = this._parent;
 		if (parent === null) return;
-		if (parent._nodeType === 9 /* DOCUMENT */) {
+		if (parent._nodeType === NODE_DOCUMENT) {
 			throw new DOMException(
 				"This element has no parent element.",
 				"NoModificationAllowedError",
@@ -764,7 +807,7 @@ export class Element extends Node {
 		let context: Element = this;
 		if (pos === "beforebegin" || pos === "afterend") {
 			const parent = this._parent;
-			if (parent === null || parent._nodeType === 9 /* DOCUMENT */) {
+			if (parent === null || parent._nodeType === NODE_DOCUMENT) {
 				throw new DOMException(
 					"The element has no parent.",
 					"NoModificationAllowedError",
@@ -849,64 +892,51 @@ export class Element extends Node {
 	}
 
 	prepend(...nodes: (Node | string)[]): void {
-		const first = this._first;
-		for (let i = 0; i < nodes.length; i++) {
-			this.insertBefore(
-				convertNodeOrText(nodes[i], this._ownerDocument),
-				first,
-			);
-		}
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		this.insertBefore(node, this._first);
 	}
 
 	append(...nodes: (Node | string)[]): void {
-		for (let i = 0; i < nodes.length; i++) {
-			this.appendChild(convertNodeOrText(nodes[i], this._ownerDocument));
-		}
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		this.appendChild(node);
 	}
 
 	replaceChildren(...nodes: (Node | string)[]): void {
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		this._ensurePreInsertionValidity(node, null, null, true);
 		while (this._first !== null) {
 			this._removeChildFast(this._first);
 		}
 		this._invalidateChildren();
-		for (let i = 0; i < nodes.length; i++) {
-			this.appendChild(convertNodeOrText(nodes[i], this._ownerDocument));
-		}
+		this._insertValidated(node, null);
 	}
 
 	before(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(
-				convertNodeOrText(nodes[i], this._ownerDocument),
-				this,
-			);
-		}
+		const viablePrev = findViablePreviousSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		const ref = viablePrev === null ? parent._first : viablePrev._next;
+		parent.insertBefore(node, ref);
 	}
 
 	after(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		const ref = this._next;
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(
-				convertNodeOrText(nodes[i], this._ownerDocument),
-				ref,
-			);
-		}
+		const viableNext = findViableNextSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		parent.insertBefore(node, viableNext);
 	}
 
 	replaceWith(...nodes: (Node | string)[]): void {
 		const parent = this._parent;
 		if (parent === null) return;
-		const ref = this._next;
-		parent.removeChild(this);
-		for (let i = 0; i < nodes.length; i++) {
-			parent.insertBefore(
-				convertNodeOrText(nodes[i], this._ownerDocument),
-				ref,
-			);
+		const viableNext = findViableNextSibling(this, nodes);
+		const node = convertNodesToNode(nodes, this._ownerDocument);
+		if (this._parent === parent) {
+			parent.replaceChild(node, this);
+		} else {
+			parent.insertBefore(node, viableNext);
 		}
 	}
 
@@ -918,23 +948,25 @@ export class Element extends Node {
 
 	/** @internal */
 	_locatePrefix(namespace: string): string | null {
-		if (this.namespaceURI === namespace && this.prefix !== null) {
-			return this.prefix;
-		}
-		const attrs = this._attrs;
-		for (let i = 0; i < attrs.length; i++) {
-			const a = attrs[i];
-			if (
-				a.prefix === "xmlns" &&
-				a._value === namespace &&
-				this.lookupNamespaceURI(a.localName) === namespace
-			) {
-				return a.localName;
+		let cur: Element | null = this;
+		while (cur !== null) {
+			if (cur.namespaceURI === namespace && cur.prefix !== null) {
+				return cur.prefix;
 			}
+			const attrs = cur._attrs;
+			for (let i = 0; i < attrs.length; i++) {
+				const a = attrs[i];
+				if (
+					a.namespaceURI === XMLNS_NAMESPACE &&
+					a.prefix === "xmlns" &&
+					a._value === namespace
+				) {
+					return a.localName;
+				}
+			}
+			cur = cur.parentElement;
 		}
-		return this.parentElement
-			? this.parentElement._locatePrefix(namespace)
-			: null;
+		return null;
 	}
 
 	override cloneNode(deep: boolean = false): Element {
@@ -946,6 +978,19 @@ export class Element extends Node {
 		}
 		if (deep) {
 			this._cloneChildrenInto(copy);
+		}
+		const sr = this._shadowRoot;
+		if (sr !== null && sr.clonable) {
+			const srCopy = new ShadowRoot(
+				copy,
+				sr.mode,
+				sr.delegatesFocus,
+				sr.slotAssignment,
+				sr.serializable,
+				true,
+			);
+			copy._shadowRoot = srCopy;
+			sr._cloneChildrenInto(srCopy);
 		}
 		return copy;
 	}
@@ -974,20 +1019,32 @@ export type InsertPosition =
 	| "beforeend"
 	| "afterend";
 
-// Shared live HTMLCollection helpers for Document and Element.
+// Shared live HTMLCollection helpers for Document and Element (version-cached for O(1) repeated reads).
 export function createElementsByTagNameCollection(
 	root: Node,
 	qualifiedName: string,
 ): HTMLCollection<Element> {
-	const isAll = qualifiedName === "*";
-	const lower = asciiLower(qualifiedName);
+	const qName = String(qualifiedName);
+	const isAll = qName === "*";
+	const lower = asciiLower(qName);
 	const ownerDoc =
-		root._nodeType === 9
+		root._nodeType === NODE_DOCUMENT
 			? (root as unknown as Document)
 			: root._ownerDocument;
-	const isHTMLDoc = ownerDoc === null || ownerDoc._isHTML;
+
+	let cache: Element[] | null = null;
+	let cacheVersion = -1;
 
 	return new HTMLCollection(() => {
+		const doc =
+			root._nodeType === NODE_DOCUMENT
+				? (root as unknown as Document)
+				: root._ownerDocument;
+		const version = doc !== null ? doc._treeVersion : -1;
+		if (cache !== null && version !== -1 && cacheVersion === version) {
+			return cache;
+		}
+		const isHTMLDoc = ownerDoc === null || ownerDoc._isHTML;
 		const out: Element[] = [];
 		let cur: Node | null = root._first;
 		while (cur !== null) {
@@ -996,11 +1053,17 @@ export function createElementsByTagNameCollection(
 				if (isAll) {
 					out.push(el);
 				} else if (isHTMLDoc && el.namespaceURI === HTML_NAMESPACE) {
-					if (asciiEqualIgnoreCase(el._tagName, lower)) {
+					const rawQName =
+						el.prefix !== null ? el.prefix + ":" + el.localName : el.localName;
+					if (rawQName === lower) {
 						out.push(el);
 					}
-				} else if (el._tagName === qualifiedName) {
-					out.push(el);
+				} else {
+					const rawQName =
+						el.prefix !== null ? el.prefix + ":" + el.localName : el.localName;
+					if (rawQName === qName) {
+						out.push(el);
+					}
 				}
 				if (el._first !== null) {
 					cur = el._first;
@@ -1013,6 +1076,8 @@ export function createElementsByTagNameCollection(
 			if (cur === null || cur === root) break;
 			cur = cur._next;
 		}
+		cache = out;
+		cacheVersion = version;
 		return out;
 	});
 }
@@ -1022,10 +1087,23 @@ export function createElementsByTagNameNSCollection(
 	namespace: string | null,
 	localName: string,
 ): HTMLCollection<Element> {
-	const ns = namespace === "" || namespace === undefined ? null : namespace;
+	const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+	const ln = String(localName);
 	const allNS = ns === "*";
-	const allLocal = localName === "*";
+	const allLocal = ln === "*";
+
+	let cache: Element[] | null = null;
+	let cacheVersion = -1;
+
 	return new HTMLCollection(() => {
+		const doc =
+			root._nodeType === NODE_DOCUMENT
+				? (root as unknown as Document)
+				: root._ownerDocument;
+		const version = doc !== null ? doc._treeVersion : -1;
+		if (cache !== null && version !== -1 && cacheVersion === version) {
+			return cache;
+		}
 		const out: Element[] = [];
 		let cur: Node | null = root._first;
 		while (cur !== null) {
@@ -1033,7 +1111,7 @@ export function createElementsByTagNameNSCollection(
 				const el = cur as unknown as Element;
 				if (
 					(allNS || el.namespaceURI === ns) &&
-					(allLocal || el.localName === localName)
+					(allLocal || el.localName === ln)
 				) {
 					out.push(el);
 				}
@@ -1048,6 +1126,8 @@ export function createElementsByTagNameNSCollection(
 			if (cur === null || cur === root) break;
 			cur = cur._next;
 		}
+		cache = out;
+		cacheVersion = version;
 		return out;
 	});
 }
@@ -1056,19 +1136,40 @@ export function createElementsByClassNameCollection(
 	root: Node,
 	classNames: string,
 ): HTMLCollection<Element> {
+	const raw = String(classNames);
 	const needed: string[] = [];
-	const len = classNames.length;
+	const len = raw.length;
 	let i = 0;
 	while (i < len) {
-		while (i < len && isAsciiWhitespace(classNames.charCodeAt(i))) i++;
+		while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
 		if (i >= len) break;
 		const start = i;
-		while (i < len && !isAsciiWhitespace(classNames.charCodeAt(i))) i++;
-		const tok = classNames.slice(start, i);
+		while (i < len && !isAsciiWhitespace(raw.charCodeAt(i))) i++;
+		const tok = raw.slice(start, i);
 		if (needed.indexOf(tok) === -1) needed.push(tok);
 	}
+
+	let cache: Element[] | null = null;
+	let cacheTreeVersion = -1;
+	let cacheClassVersion = -1;
+
 	return new HTMLCollection(() => {
 		if (needed.length === 0) return [];
+		const doc =
+			root._nodeType === NODE_DOCUMENT
+				? (root as unknown as Document)
+				: root._ownerDocument;
+		const treeVer = doc !== null ? doc._treeVersion : -1;
+		const classVer = doc !== null ? doc._classVersion : -1;
+		if (
+			cache !== null &&
+			treeVer !== -1 &&
+			cacheTreeVersion === treeVer &&
+			cacheClassVersion === classVer
+		) {
+			return cache;
+		}
+		const isQuirks = doc !== null && doc._quirksMode === "quirks";
 		const out: Element[] = [];
 		let cur: Node | null = root._first;
 		while (cur !== null) {
@@ -1078,9 +1179,24 @@ export function createElementsByClassNameCollection(
 				if (classes.length >= needed.length) {
 					let match = true;
 					for (let k = 0; k < needed.length; k++) {
-						if (classes.indexOf(needed[k]) === -1) {
-							match = false;
-							break;
+						const target = needed[k];
+						if (!isQuirks) {
+							if (classes.indexOf(target) === -1) {
+								match = false;
+								break;
+							}
+						} else {
+							let found = false;
+							for (let m = 0; m < classes.length; m++) {
+								if (asciiEqualIgnoreCase(classes[m], target)) {
+									found = true;
+									break;
+								}
+							}
+							if (!found) {
+								match = false;
+								break;
+							}
 						}
 					}
 					if (match) out.push(el);
@@ -1096,6 +1212,9 @@ export function createElementsByClassNameCollection(
 			if (cur === null || cur === root) break;
 			cur = cur._next;
 		}
+		cache = out;
+		cacheTreeVersion = treeVer;
+		cacheClassVersion = classVer;
 		return out;
 	});
 }

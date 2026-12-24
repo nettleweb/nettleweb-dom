@@ -20,10 +20,115 @@ import {
 	NODE_ELEMENT,
 	NODE_PROCESSING_INSTRUCTION,
 	NODE_TEXT,
+	XMLNS_NAMESPACE,
+	XML_NAMESPACE,
 } from "./constants.ts";
+import {
+	isValidAttributeLocalName,
+	isValidElementLocalName,
+	isValidNamespacePrefix,
+} from "../internal/char.ts";
+import type { Event } from "./events.ts";
 import type { Document } from "./document.ts";
 import type { Element } from "./element.ts";
 import type { Text } from "./character-data.ts";
+
+let nextDisconnectedId = 1;
+const disconnectedIds = new WeakMap<Node, number>();
+
+function getDisconnectedId(node: Node): number {
+	let id = disconnectedIds.get(node);
+	if (id === undefined) {
+		id = nextDisconnectedId++;
+		disconnectedIds.set(node, id);
+	}
+	return id;
+}
+
+/**
+ * Per WHATWG DOM "validate and extract" algorithm.
+ */
+export function validateAndExtract(
+	namespace: string | null,
+	qualifiedName: string,
+	context: "element" | "attribute",
+): [string | null, string | null, string] {
+	const ns = namespace === "" || namespace === undefined ? null : String(namespace);
+	const qName = String(qualifiedName);
+	let prefix: string | null = null;
+	let localName = qName;
+	const colon = qName.indexOf(":");
+	if (colon !== -1) {
+		prefix = qName.slice(0, colon);
+		localName = qName.slice(colon + 1);
+		if (!isValidNamespacePrefix(prefix)) {
+			throw new DOMException(
+				`'${qName}' is not a valid qualified name.`,
+				"InvalidCharacterError",
+			);
+		}
+	}
+	if (context === "attribute") {
+		if (!isValidAttributeLocalName(localName)) {
+			throw new DOMException(
+				`'${qName}' is not a valid attribute name.`,
+				"InvalidCharacterError",
+			);
+		}
+	} else if (!isValidElementLocalName(localName)) {
+		throw new DOMException(
+			`'${qName}' is not a valid element name.`,
+			"InvalidCharacterError",
+		);
+	}
+	if (prefix !== null && ns === null) {
+		throw new DOMException(
+			`A namespace is required for a prefixed ${context}.`,
+			"NamespaceError",
+		);
+	}
+	if (prefix === "xml" && ns !== XML_NAMESPACE) {
+		throw new DOMException(
+			"The 'xml' prefix must use the XML namespace.",
+			"NamespaceError",
+		);
+	}
+	if ((qName === "xmlns" || prefix === "xmlns") && ns !== XMLNS_NAMESPACE) {
+		throw new DOMException(
+			"The 'xmlns' name must use the XMLNS namespace.",
+			"NamespaceError",
+		);
+	}
+	if (ns === XMLNS_NAMESPACE && qName !== "xmlns" && prefix !== "xmlns") {
+		throw new DOMException(
+			"Only 'xmlns' names may use the XMLNS namespace.",
+			"NamespaceError",
+		);
+	}
+	return [ns, prefix, localName];
+}
+
+export function findViablePreviousSibling(
+	node: Node,
+	nodes: (Node | string)[],
+): Node | null {
+	let prev = node._prev;
+	while (prev !== null && nodes.indexOf(prev) !== -1) {
+		prev = prev._prev;
+	}
+	return prev;
+}
+
+export function findViableNextSibling(
+	node: Node,
+	nodes: (Node | string)[],
+): Node | null {
+	let next = node._next;
+	while (next !== null && nodes.indexOf(next) !== -1) {
+		next = next._next;
+	}
+	return next;
+}
 
 export interface GetRootNodeOptions {
 	composed?: boolean;
@@ -51,26 +156,25 @@ export abstract class Node extends EventTarget {
 	static readonly DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC =
 		DOC_POS_IMPLEMENTATION_SPECIFIC;
 
-	readonly ELEMENT_NODE = NODE_ELEMENT;
-	readonly ATTRIBUTE_NODE = NODE_ATTRIBUTE;
-	readonly TEXT_NODE = NODE_TEXT;
-	readonly CDATA_SECTION_NODE = NODE_CDATA_SECTION;
-	readonly ENTITY_REFERENCE_NODE = 5;
-	readonly ENTITY_NODE = 6;
-	readonly PROCESSING_INSTRUCTION_NODE = NODE_PROCESSING_INSTRUCTION;
-	readonly COMMENT_NODE = NODE_COMMENT;
-	readonly DOCUMENT_NODE = NODE_DOCUMENT;
-	readonly DOCUMENT_TYPE_NODE = NODE_DOCUMENT_TYPE;
-	readonly DOCUMENT_FRAGMENT_NODE = NODE_DOCUMENT_FRAGMENT;
-	readonly NOTATION_NODE = 12;
+	declare readonly ELEMENT_NODE: number;
+	declare readonly ATTRIBUTE_NODE: number;
+	declare readonly TEXT_NODE: number;
+	declare readonly CDATA_SECTION_NODE: number;
+	declare readonly ENTITY_REFERENCE_NODE: number;
+	declare readonly ENTITY_NODE: number;
+	declare readonly PROCESSING_INSTRUCTION_NODE: number;
+	declare readonly COMMENT_NODE: number;
+	declare readonly DOCUMENT_NODE: number;
+	declare readonly DOCUMENT_TYPE_NODE: number;
+	declare readonly DOCUMENT_FRAGMENT_NODE: number;
+	declare readonly NOTATION_NODE: number;
 
-	readonly DOCUMENT_POSITION_DISCONNECTED = DOC_POS_DISCONNECTED;
-	readonly DOCUMENT_POSITION_PRECEDING = DOC_POS_PRECEDING;
-	readonly DOCUMENT_POSITION_FOLLOWING = DOC_POS_FOLLOWING;
-	readonly DOCUMENT_POSITION_CONTAINS = DOC_POS_CONTAINS;
-	readonly DOCUMENT_POSITION_CONTAINED_BY = DOC_POS_CONTAINED_BY;
-	readonly DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC =
-		DOC_POS_IMPLEMENTATION_SPECIFIC;
+	declare readonly DOCUMENT_POSITION_DISCONNECTED: number;
+	declare readonly DOCUMENT_POSITION_PRECEDING: number;
+	declare readonly DOCUMENT_POSITION_FOLLOWING: number;
+	declare readonly DOCUMENT_POSITION_CONTAINS: number;
+	declare readonly DOCUMENT_POSITION_CONTAINED_BY: number;
+	declare readonly DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: number;
 
 	// Monomorphic intrusive linked-list fields (initialized in order for fast V8 hidden classes).
 	/** @internal */
@@ -188,6 +292,29 @@ export abstract class Node extends EventTarget {
 	}
 
 	/** @internal */
+	_childCount(): number {
+		let count = 0;
+		let c = this._first;
+		while (c !== null) {
+			count++;
+			c = c._next;
+		}
+		return count;
+	}
+
+	/** @internal */
+	_childAt(index: number): Node | null {
+		let i = 0;
+		let c = this._first;
+		while (c !== null) {
+			if (i === index) return c;
+			i++;
+			c = c._next;
+		}
+		return null;
+	}
+
+	/** @internal */
 	_invalidateChildren(): void {
 		this._childVersion++;
 		this._childCache = null;
@@ -201,7 +328,7 @@ export abstract class Node extends EventTarget {
 	}
 
 	/** @internal */
-	override _getEventParent(): EventTarget | null {
+	override _getEventParent(_event?: Event): EventTarget | null {
 		return this._parent;
 	}
 
@@ -397,6 +524,16 @@ export abstract class Node extends EventTarget {
 	_adoptInto(doc: Document): void {
 		if (this._ownerDocument === doc) return;
 		this._ownerDocument = doc;
+		if (this._nodeType === NODE_ELEMENT) {
+			const el = this as unknown as Element;
+			const attrs = el._attrs;
+			for (let i = 0; i < attrs.length; i++) {
+				attrs[i]._ownerDocument = doc;
+			}
+			if (el._shadowRoot !== null) {
+				el._shadowRoot._adoptInto(doc);
+			}
+		}
 		let c = this._first;
 		while (c !== null) {
 			c._adoptInto(doc);
@@ -405,7 +542,12 @@ export abstract class Node extends EventTarget {
 	}
 
 	/** @internal */
-	_ensurePreInsertionValidity(node: Node, child: Node | null): void {
+	_ensurePreInsertionValidity(
+		node: Node,
+		child: Node | null,
+		excludeChild: Node | null = null,
+		excludeAll: boolean = false,
+	): void {
 		const parentType = this._nodeType;
 		if (
 			parentType !== NODE_DOCUMENT &&
@@ -458,116 +600,106 @@ export abstract class Node extends EventTarget {
 				"HierarchyRequestError",
 			);
 		}
-		if (
-			(nodeType === NODE_TEXT || nodeType === NODE_CDATA_SECTION) &&
-			parentType === NODE_DOCUMENT
-		) {
+		if (parentType !== NODE_DOCUMENT) {
+			if (nodeType === NODE_DOCUMENT_TYPE) {
+				throw new DOMException(
+					"DocumentType can only be inserted into a Document.",
+					"HierarchyRequestError",
+				);
+			}
+			return;
+		}
+		if (nodeType === NODE_TEXT || nodeType === NODE_CDATA_SECTION) {
 			throw new DOMException(
 				"Cannot insert a Text node directly into a Document.",
 				"HierarchyRequestError",
 			);
 		}
-		if (nodeType === NODE_DOCUMENT_TYPE && parentType !== NODE_DOCUMENT) {
-			throw new DOMException(
-				"DocumentType can only be inserted into a Document.",
-				"HierarchyRequestError",
-			);
+		if (nodeType === NODE_COMMENT || nodeType === NODE_PROCESSING_INSTRUCTION) {
+			return;
 		}
-		if (parentType === NODE_DOCUMENT) {
-			if (nodeType === NODE_DOCUMENT_FRAGMENT) {
-				let elemCount = 0;
-				let c = node._first;
-				while (c !== null) {
-					if (c._nodeType === NODE_TEXT || c._nodeType === NODE_CDATA_SECTION) {
-						throw new DOMException(
-							"Cannot insert a Text node directly into a Document.",
-							"HierarchyRequestError",
-						);
-					}
-					if (c._nodeType === NODE_ELEMENT) elemCount++;
-					c = c._next;
-				}
-				if (elemCount > 1) {
+		if (nodeType === NODE_DOCUMENT_FRAGMENT) {
+			let elemCount = 0;
+			let c = node._first;
+			while (c !== null) {
+				if (c._nodeType === NODE_TEXT || c._nodeType === NODE_CDATA_SECTION) {
 					throw new DOMException(
-						"Only one element on document allowed.",
+						"Cannot insert a Text node directly into a Document.",
 						"HierarchyRequestError",
 					);
 				}
-				if (elemCount === 1) {
-					if (this._hasElementChild()) {
-						throw new DOMException(
-							"Only one element on document allowed.",
-							"HierarchyRequestError",
-						);
-					}
-					if (child !== null) {
-						if (child._nodeType === NODE_DOCUMENT_TYPE) {
-							throw new DOMException(
-								"Cannot insert an element before a doctype.",
-								"HierarchyRequestError",
-							);
-						}
-						if (child._hasFollowingDoctype()) {
-							throw new DOMException(
-								"Cannot insert an element before a doctype.",
-								"HierarchyRequestError",
-							);
-						}
-					}
-				}
-			} else if (nodeType === NODE_ELEMENT) {
-				if (this._hasElementChild()) {
-					throw new DOMException(
-						"Only one element on document allowed.",
-						"HierarchyRequestError",
-					);
-				}
+				if (c._nodeType === NODE_ELEMENT) elemCount++;
+				c = c._next;
+			}
+			if (elemCount > 1) {
+				throw new DOMException(
+					"Only one element on document allowed.",
+					"HierarchyRequestError",
+				);
+			}
+			if (elemCount === 0) return;
+		}
+		if (nodeType === NODE_DOCUMENT_FRAGMENT || nodeType === NODE_ELEMENT) {
+			if (!excludeAll && this._hasElementChild(excludeChild)) {
+				throw new DOMException(
+					"Only one element on document allowed.",
+					"HierarchyRequestError",
+				);
+			}
+			if (child !== null) {
 				if (
-					child !== null &&
-					(child._nodeType === NODE_DOCUMENT_TYPE ||
-						child._hasFollowingDoctype())
+					child._nodeType === NODE_DOCUMENT_TYPE &&
+					!excludeAll &&
+					child !== excludeChild
 				) {
 					throw new DOMException(
 						"Cannot insert an element before a doctype.",
 						"HierarchyRequestError",
 					);
 				}
-			} else if (nodeType === NODE_DOCUMENT_TYPE) {
-				if (this._hasDoctypeChild()) {
+				if (child._hasFollowingDoctype()) {
 					throw new DOMException(
-						"Only one doctype on document allowed.",
-						"HierarchyRequestError",
-					);
-				}
-				if (child !== null && child._hasPrecedingElement()) {
-					throw new DOMException(
-						"Cannot insert a doctype after an element.",
-						"HierarchyRequestError",
-					);
-				}
-				if (child === null && this._hasElementChild()) {
-					throw new DOMException(
-						"Cannot insert a doctype after an element.",
+						"Cannot insert an element before a doctype.",
 						"HierarchyRequestError",
 					);
 				}
 			}
+			return;
+		}
+		// nodeType === NODE_DOCUMENT_TYPE
+		if (!excludeAll && this._hasDoctypeChild(excludeChild)) {
+			throw new DOMException(
+				"Only one doctype on document allowed.",
+				"HierarchyRequestError",
+			);
+		}
+		if (child !== null && child._hasPrecedingElement()) {
+			throw new DOMException(
+				"Cannot insert a doctype after an element.",
+				"HierarchyRequestError",
+			);
+		}
+		if (child === null && !excludeAll && this._hasElementChild(excludeChild)) {
+			throw new DOMException(
+				"Cannot insert a doctype after an element.",
+				"HierarchyRequestError",
+			);
 		}
 	}
 
-	private _hasElementChild(): boolean {
+	private _hasElementChild(exclude: Node | null = null): boolean {
 		let c = this._first;
 		while (c !== null) {
-			if (c._nodeType === NODE_ELEMENT) return true;
+			if (c !== exclude && c._nodeType === NODE_ELEMENT) return true;
 			c = c._next;
 		}
 		return false;
 	}
 
-	private _hasDoctypeChild(): boolean {
+	private _hasDoctypeChild(exclude: Node | null = null): boolean {
 		let c = this._first;
 		while (c !== null) {
-			if (c._nodeType === NODE_DOCUMENT_TYPE) return true;
+			if (c !== exclude && c._nodeType === NODE_DOCUMENT_TYPE) return true;
 			c = c._next;
 		}
 		return false;
@@ -597,12 +729,19 @@ export abstract class Node extends EventTarget {
 		if (referenceChild === node) {
 			referenceChild = node._next;
 		}
+		this._insertValidated(node, referenceChild);
+		return node;
+	}
+
+	/** @internal */
+	_insertValidated(node: Node, referenceChild: Node | null): void {
 		const targetDoc =
 			this._nodeType === NODE_DOCUMENT
 				? (this as unknown as Document)
 				: this._ownerDocument;
 
 		if (node._nodeType === NODE_DOCUMENT_FRAGMENT) {
+			if (node._first === null) return;
 			let c = node._first;
 			while (c !== null) {
 				const next = c._next;
@@ -619,12 +758,15 @@ export abstract class Node extends EventTarget {
 			}
 			node._invalidateChildren();
 			this._invalidateChildren();
-			return node;
+			return;
 		}
 
-		if (node._parent !== null) {
-			node._parent._removeChildFast(node);
-			// Wait: if node was removed from `this`, its parent invalidation is handled below
+		const oldParent = node._parent;
+		if (oldParent !== null) {
+			oldParent._removeChildFast(node);
+			if (oldParent !== this) {
+				oldParent._invalidateChildren();
+			}
 		}
 		if (targetDoc !== null && node._ownerDocument !== targetDoc) {
 			node._adoptInto(targetDoc);
@@ -635,7 +777,6 @@ export abstract class Node extends EventTarget {
 			this._appendChildFast(node);
 		}
 		this._invalidateChildren();
-		return node;
 	}
 
 	appendChild<T extends Node>(node: T): T {
@@ -655,104 +796,65 @@ export abstract class Node extends EventTarget {
 	}
 
 	replaceChild<T extends Node>(node: Node, child: T): T {
-		if (child._parent !== this) {
-			throw new DOMException(
-				"The node to be replaced is not a child of this node.",
-				"NotFoundError",
-			);
+		this._ensurePreInsertionValidity(node, child, child);
+		let referenceChild: Node | null = child._next;
+		if (referenceChild === node) {
+			referenceChild = node._next;
 		}
-		const parentType = this._nodeType;
-		if (
-			parentType !== NODE_DOCUMENT &&
-			parentType !== NODE_DOCUMENT_FRAGMENT &&
-			parentType !== NODE_ELEMENT
-		) {
-			throw new DOMException(
-				"This node type does not support children.",
-				"HierarchyRequestError",
-			);
-		}
-		// Temporarily validate basic ancestor constraint
-		let cur: Node | null = this;
-		while (cur !== null) {
-			if (cur === node) {
-				throw new DOMException(
-					"The new child element contains the parent.",
-					"HierarchyRequestError",
-				);
+		const targetDoc =
+			this._nodeType === NODE_DOCUMENT
+				? (this as unknown as Document)
+				: this._ownerDocument;
+		if (node !== child && node._parent !== null) {
+			const oldParent = node._parent;
+			oldParent._removeChildFast(node);
+			if (oldParent !== this) {
+				oldParent._invalidateChildren();
 			}
-			cur = cur._parent;
+		}
+		if (targetDoc !== null && node._ownerDocument !== targetDoc) {
+			node._adoptInto(targetDoc);
+		}
+		if (child._parent !== null) {
+			this._removeChildFast(child);
 		}
 		if (node === child) {
+			if (referenceChild !== null) {
+				this._insertBeforeFast(node, referenceChild);
+			} else {
+				this._appendChildFast(node);
+			}
+			this._invalidateChildren();
 			return child;
 		}
-		const next = child._next;
-		let referenceChild: Node | null = next === node ? node._next : next;
-		// Validate replacement for Document parent
-		if (parentType === NODE_DOCUMENT) {
-			const nt = node._nodeType;
-			if (nt === NODE_TEXT || nt === NODE_CDATA_SECTION) {
-				throw new DOMException(
-					"Cannot insert a Text node directly into a Document.",
-					"HierarchyRequestError",
-				);
-			}
-			if (nt === NODE_ELEMENT) {
-				let c = this._first;
-				while (c !== null) {
-					if (c !== child && c._nodeType === NODE_ELEMENT) {
-						throw new DOMException(
-							"Only one element on document allowed.",
-							"HierarchyRequestError",
-						);
-					}
-					c = c._next;
-				}
-			}
-			if (nt === NODE_DOCUMENT_TYPE) {
-				let c = this._first;
-				while (c !== null) {
-					if (c !== child && c._nodeType === NODE_DOCUMENT_TYPE) {
-						throw new DOMException(
-							"Only one doctype on document allowed.",
-							"HierarchyRequestError",
-						);
-					}
-					c = c._next;
-				}
-			}
-		}
-		this._removeChildFast(child);
-		if (referenceChild !== null && referenceChild._parent !== this) {
-			referenceChild = null;
-		}
-		this.insertBefore(node, referenceChild);
+		this._insertValidated(node, referenceChild);
 		return child;
 	}
 
 	normalize(): void {
+		let dirty = false;
 		let c = this._first;
 		while (c !== null) {
 			const next = c._next;
 			if (c._nodeType === NODE_TEXT) {
 				const textNode = c as unknown as Text;
-				if (textNode.data.length === 0) {
+				if (textNode._data.length === 0) {
 					this._removeChildFast(c);
-					this._invalidateChildren();
+					dirty = true;
 					c = next;
 					continue;
 				}
-				let merged = textNode.data;
+				let merged = textNode._data;
 				let run = c._next;
 				while (run !== null && run._nodeType === NODE_TEXT) {
-					merged += (run as unknown as Text).data;
+					merged += (run as unknown as Text)._data;
 					const afterRun = run._next;
 					this._removeChildFast(run);
 					run = afterRun;
 				}
-				if (merged.length !== textNode.data.length) {
-					textNode.data = merged;
-					this._invalidateChildren();
+				if (merged.length !== textNode._data.length) {
+					textNode._data = merged;
+					dirty = true;
 				}
 				c = run;
 			} else {
@@ -761,6 +863,9 @@ export abstract class Node extends EventTarget {
 				}
 				c = next;
 			}
+		}
+		if (dirty) {
+			this._invalidateChildren();
 		}
 	}
 
@@ -796,12 +901,16 @@ export abstract class Node extends EventTarget {
 			}
 		}
 
-		// Different roots => disconnected
-		if (chainA[chainA.length - 1] !== chainB[chainB.length - 1]) {
+		// Different roots => disconnected (consistent ordering via lazy root IDs)
+		const rootA = chainA[chainA.length - 1];
+		const rootB = chainB[chainB.length - 1];
+		if (rootA !== rootB) {
+			const idA = getDisconnectedId(rootA);
+			const idB = getDisconnectedId(rootB);
 			return (
 				DOC_POS_DISCONNECTED |
 				DOC_POS_IMPLEMENTATION_SPECIFIC |
-				DOC_POS_PRECEDING
+				(idA < idB ? DOC_POS_FOLLOWING : DOC_POS_PRECEDING)
 			);
 		}
 
@@ -853,45 +962,39 @@ export abstract class Node extends EventTarget {
 	}
 
 	lookupNamespaceURI(prefix: string | null): string | null {
-		if (prefix === "") prefix = null;
-		const nt = this._nodeType;
-		if (nt === NODE_ELEMENT) {
-			const el = this as unknown as Element;
-			if (el.namespaceURI !== null && el.prefix === prefix) {
+		const p = prefix === "" || prefix === undefined ? null : prefix;
+		let cur: Node | null = this;
+		const nt = cur._nodeType;
+		if (nt === NODE_DOCUMENT) {
+			cur = (cur as unknown as Document).documentElement;
+		} else if (nt === NODE_DOCUMENT_TYPE || nt === NODE_DOCUMENT_FRAGMENT) {
+			return null;
+		} else if (nt === NODE_ATTRIBUTE) {
+			cur = (cur as unknown as { ownerElement: Element | null }).ownerElement;
+		} else if (nt !== NODE_ELEMENT) {
+			cur = cur.parentElement;
+		}
+		while (cur !== null && cur._nodeType === NODE_ELEMENT) {
+			const el = cur as unknown as Element;
+			if (p === "xml") return XML_NAMESPACE;
+			if (p === "xmlns") return XMLNS_NAMESPACE;
+			if (el.namespaceURI !== null && el.prefix === p) {
 				return el.namespaceURI;
 			}
 			const attrs = el._attrs;
 			for (let i = 0; i < attrs.length; i++) {
 				const attr = attrs[i];
 				if (
-					attr.namespaceURI === "http://www.w3.org/2000/xmlns/" &&
-					((attr.prefix === "xmlns" && attr.localName === prefix) ||
-						(prefix === null &&
-							attr.prefix === null &&
-							attr.localName === "xmlns"))
+					attr.namespaceURI === XMLNS_NAMESPACE &&
+					((attr.prefix === "xmlns" && attr.localName === p) ||
+						(p === null && attr.prefix === null && attr.localName === "xmlns"))
 				) {
-					return attr.value === "" ? null : attr.value;
+					return attr._value === "" ? null : attr._value;
 				}
 			}
-			return this.parentElement
-				? this.parentElement.lookupNamespaceURI(prefix)
-				: null;
+			cur = el.parentElement;
 		}
-		if (nt === NODE_DOCUMENT) {
-			const docEl = (this as unknown as Document).documentElement;
-			return docEl ? docEl.lookupNamespaceURI(prefix) : null;
-		}
-		if (nt === NODE_DOCUMENT_TYPE || nt === NODE_DOCUMENT_FRAGMENT) {
-			return null;
-		}
-		if (nt === NODE_ATTRIBUTE) {
-			const owner = (this as unknown as { ownerElement: Element | null })
-				.ownerElement;
-			return owner ? owner.lookupNamespaceURI(prefix) : null;
-		}
-		return this.parentElement
-			? this.parentElement.lookupNamespaceURI(prefix)
-			: null;
+		return null;
 	}
 
 	lookupPrefix(namespace: string | null): string | null {
@@ -931,3 +1034,27 @@ export abstract class Node extends EventTarget {
 		}
 	}
 }
+
+Object.defineProperties(Node.prototype, {
+	ELEMENT_NODE: { value: NODE_ELEMENT, enumerable: true },
+	ATTRIBUTE_NODE: { value: NODE_ATTRIBUTE, enumerable: true },
+	TEXT_NODE: { value: NODE_TEXT, enumerable: true },
+	CDATA_SECTION_NODE: { value: NODE_CDATA_SECTION, enumerable: true },
+	ENTITY_REFERENCE_NODE: { value: 5, enumerable: true },
+	ENTITY_NODE: { value: 6, enumerable: true },
+	PROCESSING_INSTRUCTION_NODE: { value: NODE_PROCESSING_INSTRUCTION, enumerable: true },
+	COMMENT_NODE: { value: NODE_COMMENT, enumerable: true },
+	DOCUMENT_NODE: { value: NODE_DOCUMENT, enumerable: true },
+	DOCUMENT_TYPE_NODE: { value: NODE_DOCUMENT_TYPE, enumerable: true },
+	DOCUMENT_FRAGMENT_NODE: { value: NODE_DOCUMENT_FRAGMENT, enumerable: true },
+	NOTATION_NODE: { value: 12, enumerable: true },
+	DOCUMENT_POSITION_DISCONNECTED: { value: DOC_POS_DISCONNECTED, enumerable: true },
+	DOCUMENT_POSITION_PRECEDING: { value: DOC_POS_PRECEDING, enumerable: true },
+	DOCUMENT_POSITION_FOLLOWING: { value: DOC_POS_FOLLOWING, enumerable: true },
+	DOCUMENT_POSITION_CONTAINS: { value: DOC_POS_CONTAINS, enumerable: true },
+	DOCUMENT_POSITION_CONTAINED_BY: { value: DOC_POS_CONTAINED_BY, enumerable: true },
+	DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: {
+		value: DOC_POS_IMPLEMENTATION_SPECIFIC,
+		enumerable: true,
+	},
+});
