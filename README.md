@@ -8,9 +8,9 @@ npm install @nettleweb/dom@latest
 
 ## Example
 ```js
-import dom from "@nettleweb/dom";
+import { DOMParser } from "@nettleweb/dom";
 
-var parser = new dom.DOMParser();
+var parser = new DOMParser();
 var document = parser.parseFromString(`<!DOCTYPE html><html lang="en">
 	<head>
 		<meta charset="utf-8" />
