@@ -1,0 +1,12 @@
+{
+	"type": "module",
+	"private": true,
+	"scripts": {
+		"bench": "node bench.mjs",
+		"bench:bun": "bun bench.mjs"
+	},
+	"dependencies": {
+		"jsdom": "latest",
+		"linkedom": "latest"
+	}
+}
